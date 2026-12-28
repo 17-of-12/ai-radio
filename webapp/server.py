@@ -1536,6 +1536,18 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    # -- search-engine hygiene: the desk, its API and the exported player are
+    # private; every response says so (meta tags alone miss JSON, mp3 and
+    # 401/302 bodies, and a 401 robots.txt reads as 'no rules')
+    def send_response(self, code, message=None):
+        self._last_status = code
+        super().send_response(code, message)
+
+    def end_headers(self):
+        if getattr(self, '_last_status', 200) != 100:
+            self.send_header('X-Robots-Tag', 'noindex, nofollow')
+        super().end_headers()
+
     # -- helpers
     MAX_BODY_BYTES = 1024 * 1024  # 1 MiB — /api/login is pre-auth, so the
                                    # body cap must not depend on the session
@@ -1659,6 +1671,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlsplit(self.path)
         p = u.path
+        if p == '/robots.txt':
+            return self._send(200, 'User-agent: *\nDisallow: /\n',
+                              'text/plain; charset=utf-8',
+                              {'Cache-Control': 'no-store'})
         if p == '/api/me':
             return self._json({'authed': self._authed(), 'password_set': bool(PASSWORD)})
         if p == '/favicon.ico':
