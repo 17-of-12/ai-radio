@@ -19,6 +19,9 @@
      the bundle relies on row.firstElementChild for aria updates
    - any failure (missing JSON, missing fields) bails silently: the music
      keeps playing
+   - manage mode also adds a drag grip per row and reorders by moving the DOM
+     row, then posting the new id order to the desk — the desk re-validates it
+     as a permutation before it touches the server
 */
 (function () {
   'use strict';
@@ -44,6 +47,12 @@
   var SVG_X =
     '<svg class="ti-ico" viewBox="0 0 24 24" aria-hidden="true">' +
     '<path d="M6 6l12 12M18 6 6 18"/></svg>';
+  /* 2×3 dot grip, filled (player-info.css overrides .ti-ico's stroke defaults) */
+  var SVG_GRIP =
+    '<svg class="ti-ico ti-grip" viewBox="0 0 24 24" aria-hidden="true">' +
+    '<circle cx="9" cy="6" r="1.5"/><circle cx="15" cy="6" r="1.5"/>' +
+    '<circle cx="9" cy="12" r="1.5"/><circle cx="15" cy="12" r="1.5"/>' +
+    '<circle cx="9" cy="18" r="1.5"/><circle cx="15" cy="18" r="1.5"/></svg>';
 
   /* Same rule the generator uses for its keys: decode, then strip one leading ./ */
   function norm(s) {
@@ -212,6 +221,21 @@
 
   function decorateRow(row, entry, info) {
     var track = row.querySelector ? row.querySelector('.track') : null;
+    var manage = manageMode();
+
+    var drag = null;
+    if (manage && info && info.job_id) {
+      /* the reorder reads the ids back off the DOM rows, so each row carries
+         its own job id; a row without one is skipped from the id list */
+      if (row.dataset) row.dataset.jobId = String(info.job_id);
+      drag = document.createElement('button');
+      drag.className = 'drag-btn';
+      drag.setAttribute('type', 'button');
+      drag.setAttribute('draggable', 'true');
+      drag.setAttribute('aria-label', 'Drag to reorder');
+      drag.setAttribute('title', 'Drag to reorder (or focus and press ↑ ↓)');
+      drag.innerHTML = SVG_GRIP;
+    }
 
     var infoBtn = document.createElement('button');
     infoBtn.className = 'info-btn';
@@ -236,7 +260,7 @@
     });
 
     var rm = null;
-    if (manageMode() && info && info.job_id) {
+    if (manage && info && info.job_id) {
       rm = document.createElement('button');
       rm.className = 'rm-btn';
       rm.setAttribute('type', 'button');
@@ -251,11 +275,16 @@
 
     if (track && row.insertBefore) {
       /* after button.track, never before it (bundle reads row.firstElementChild);
-         final button order: .track, info, dl, remove */
-      row.insertBefore(infoBtn, track.nextSibling);
-      row.insertBefore(dl, infoBtn.nextSibling);
-      if (rm) row.insertBefore(rm, dl.nextSibling);
+         final button order: .track, grip, info, dl, remove */
+      var after = track;
+      if (drag) { row.insertBefore(drag, after.nextSibling); after = drag; }
+      row.insertBefore(infoBtn, after.nextSibling);
+      after = infoBtn;
+      row.insertBefore(dl, after.nextSibling);
+      after = dl;
+      if (rm) row.insertBefore(rm, after.nextSibling);
     } else if (row.appendChild) {
+      if (drag) row.appendChild(drag);
       row.appendChild(infoBtn);
       row.appendChild(dl);
       if (rm) row.appendChild(rm);
@@ -281,6 +310,158 @@
       decorateRow(row, entry, info);
       if (row.dataset) row.dataset.infoDecorated = '1';
     }
+  }
+
+  /* ---- click-and-drag reordering (manage mode only) ----
+     The desk owns the published playlist; the player only moves its own DOM
+     rows and posts the resulting id order. The desk validates it as a
+     permutation of what it already knows (see app.js onRadioFrameMessage),
+     so a forged or stale message can never add, drop or invent a track.
+
+     Listeners are delegated on #rows: the bundle replaceChildren()s it on
+     every playlist change, so per-row listeners would be lost — and they are
+     wired once (dndWired) because #rows itself survives. */
+  var dragRow = null;      /* the row being dragged (or keyboard-moved) */
+  var dragOrder = null;    /* its id order before the move, for the diff */
+  var dropAfter = false;   /* the current drop marker's side */
+  var dndWired = false;
+
+  function rowsHost() {
+    return document.querySelector ? document.querySelector('#rows') : null;
+  }
+
+  /* job ids in DOM order, skipping rows without one (undecorated / unknown) */
+  function rowJobIds(rowsEl) {
+    var out = [];
+    var rows = rowsEl && rowsEl.querySelectorAll ? rowsEl.querySelectorAll('.row') : [];
+    for (var i = 0; i < rows.length; i++) {
+      var id = rows[i] && rows[i].dataset ? rows[i].dataset.jobId : '';
+      if (id) out.push(String(id));
+    }
+    return out;
+  }
+
+  function clearDropMarks() {
+    var rowsEl = rowsHost();
+    var rows = rowsEl && rowsEl.querySelectorAll ? rowsEl.querySelectorAll('.row') : [];
+    for (var i = 0; i < rows.length; i++) {
+      if (!rows[i] || !rows[i].classList) continue;
+      rows[i].classList.remove('drop-before');
+      rows[i].classList.remove('drop-after');
+    }
+  }
+
+  function clearDragState() {
+    if (dragRow && dragRow.classList) dragRow.classList.remove('dragging');
+    clearDropMarks();
+    dragRow = null;
+    dragOrder = null;
+    dropAfter = false;
+  }
+
+  /* The only path to the parent: DOM order vs the pre-move order. Identical
+     (or a length change, i.e. rows we do not own) means nothing moved, so no
+     message is posted — a cancelled drag ends up here too. */
+  function commitReorder() {
+    var rowsEl = rowsHost();
+    var ids = rowJobIds(rowsEl);
+    var before = dragOrder;
+    var same = !!before && before.length === ids.length && before.join('\u0001') === ids.join('\u0001');
+    clearDragState();
+    if (!before || before.length !== ids.length || same) return;
+    post({ type: 'airadio:reorderTracks', ids: ids });
+  }
+
+  function rowUnder(e, rowsEl) {
+    var row = e && e.target && e.target.closest ? e.target.closest('.row') : null;
+    if (!row || row === dragRow) return null;
+    if (!rowsEl.children || row.parentNode !== rowsEl) return null;  /* not a playlist row */
+    return row;
+  }
+
+  function onDragStart(e) {
+    var rowsEl = rowsHost();
+    if (!rowsEl) return;
+    var grip = e && e.target && e.target.closest ? e.target.closest('.drag-btn') : null;
+    var row = grip && grip.closest ? grip.closest('.row') : null;
+    if (!row || row.parentNode !== rowsEl) return;
+    dragRow = row;
+    dragOrder = rowJobIds(rowsEl);
+    dropAfter = false;
+    if (row.classList) row.classList.add('dragging');
+    try {
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', (row.dataset && row.dataset.jobId) || '');
+      }
+    } catch (err) { /* some UAs refuse setData outside a real drag */ }
+  }
+
+  function onDragOver(e) {
+    if (!dragRow) return;
+    if (e && e.preventDefault) e.preventDefault();   /* no preventDefault, no drop */
+    var rowsEl = rowsHost();
+    if (!rowsEl) return;
+    var row = rowUnder(e, rowsEl);
+    if (!row) { clearDropMarks(); return; }
+    /* mark the side the pointer is over; the DOM only moves on drop */
+    var rect = row.getBoundingClientRect ? row.getBoundingClientRect() : null;
+    var after = !!rect && e && typeof e.clientY === 'number' &&
+      e.clientY > rect.top + rect.height / 2;
+    clearDropMarks();
+    if (row.classList) row.classList.add(after ? 'drop-after' : 'drop-before');
+    dropAfter = after;
+  }
+
+  function onDrop(e) {
+    if (e && e.preventDefault) e.preventDefault();
+    if (!dragRow) return;
+    var rowsEl = rowsHost();
+    var row = rowsEl ? rowUnder(e, rowsEl) : null;
+    if (row) rowsEl.insertBefore(dragRow, dropAfter ? row.nextSibling : row);
+    commitReorder();
+  }
+
+  function onDragEnd() {
+    /* no drop landed (cancelled, or dropped outside): commit() diffs against
+       the unchanged order and posts nothing, then clears the marks */
+    commitReorder();
+  }
+
+  /* Keyboard equivalent: focus a grip, ArrowUp/ArrowDown moves the row one
+     step. Same commit, same message — the handle is the accessible path. */
+  function onKeyDown(e) {
+    if (!e) return;
+    var grip = e.target && e.target.closest ? e.target.closest('.drag-btn') : null;
+    if (!grip) return;
+    var row = grip.closest ? grip.closest('.row') : null;
+    var rowsEl = rowsHost();
+    if (!row || !rowsEl || !rowsEl.children) return;
+    var up = e.key === 'ArrowUp';
+    if (!up && e.key !== 'ArrowDown') return;
+    var kids = rowsEl.children;
+    var i = -1;
+    for (var k = 0; k < kids.length; k++) { if (kids[k] === row) { i = k; break; } }
+    var to = up ? i - 1 : i + 1;
+    if (i < 0 || to < 0 || to >= kids.length) return;  /* no-op at the ends */
+    if (e.preventDefault) e.preventDefault();
+    if (!dragRow) { dragRow = row; dragOrder = rowJobIds(rowsEl); }  /* keyboard move */
+    if (up) rowsEl.insertBefore(row, kids[to]);
+    else rowsEl.insertBefore(row, kids[to + 1] || null);
+    commitReorder();
+    if (grip.focus) grip.focus();
+  }
+
+  function wireReorder() {
+    if (dndWired || !manageMode()) return;
+    var rowsEl = rowsHost();
+    if (!rowsEl || !rowsEl.addEventListener) return;
+    dndWired = true;
+    rowsEl.addEventListener('dragstart', onDragStart);
+    rowsEl.addEventListener('dragover', onDragOver);
+    rowsEl.addEventListener('drop', onDrop);
+    rowsEl.addEventListener('dragend', onDragEnd);
+    rowsEl.addEventListener('keydown', onKeyDown);
   }
 
   /* Manage-mode chrome: the html class (drops the standalone empty-state and
@@ -311,6 +492,7 @@
 
   function init() {
     decorateRows();
+    wireReorder();
     var rowsEl = document.querySelector('#rows');
     if (rowsEl && typeof MutationObserver !== 'undefined') {
       /* childList on #rows only: fires on the bundle's replaceChildren() and

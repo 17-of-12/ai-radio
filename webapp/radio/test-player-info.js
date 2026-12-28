@@ -17,6 +17,8 @@
  *   G. all strings are escaped (no raw HTML injection into the dialog)
  *   H. missing radio-info.json bails silently (music still plays)
  *   I. window.RADIO_DESK adds the "open in fusion desk" link, and only then
+ *   J. manage mode: remove button + desk-manage chrome
+ *   L. manage-mode drag reorder: grip, row job ids, DnD sequence, keyboard
  *
  * Data source — never a hardcoded host path:
  *   node test-player-info.js [/path/to/radio]
@@ -573,6 +575,11 @@ class FakeEl {
     const i = this.parentNode.children.indexOf(this);
     return this.parentNode.children[i + 1] || null;
   }
+  closest(sel) {
+    let n = this;
+    while (n) { if (matches(n, sel)) return n; n = n.parentNode; }
+    return null;
+  }
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
   querySelectorAll(sel) {
     const out = [];
@@ -921,11 +928,11 @@ function decoratedRows(rowsEl) {
     for (let i = 0; i < n; i++) {
       const row = env.rowsEl.querySelectorAll('.row')[i];
       const rm = row.querySelector('.rm-btn');
-      if (!rm || row.children[3] !== rm || rm.getAttribute('aria-label') !== 'Remove from player') {
+      if (!rm || row.children[4] !== rm || rm.getAttribute('aria-label') !== 'Remove from player') {
         okRm = false; console.log('    row ' + i + ' rm order: ' + row.children.map((c) => c.className).join(','));
       }
     }
-    check(`rm-btn on all ${n} rows, in order track,info,dl,rm`, okRm);
+    check(`rm-btn on all ${n} rows, in order track,grip,info,dl,rm`, okRm);
     slot.dispatch('click', {});
     check('slot click posts airadio:browseLibrary to the parent',
       posted.length === 1 && posted[0].m.type === 'airadio:browseLibrary');
@@ -961,6 +968,206 @@ function decoratedRows(rowsEl) {
     check('empty playlist in the desk: slot rendered, empty copy shown',
       !!env3.doc.body.querySelector('#desk-add')
       && env3.doc.body.querySelector('#desk-add-empty').hidden === false);
+  }
+
+  /* ---- L. manage-mode drag reorder: grip, DnD sequence, keyboard ---- */
+  console.log('\nL. manage-mode drag reorder');
+  {
+    /* the fixture's job ids, keyed by normalised src — rows are matched through
+       norm(src), never assumed to be in playlist order */
+    const jobOf = new Map(infoDoc.tracks.map((t) => [norm(t.src), t.job_id]));
+    const orderIds = playlist.map((e) => jobOf.get(norm(e.src)));
+    const idOrder = (rowsEl) => rowsEl.querySelectorAll('.row').map((r) => r.dataset.jobId);
+    const reorders = (msgs) => msgs.filter((m) => m.type === 'airadio:reorderTracks');
+    /* the expected DOM order for "row `from` moved next to `to`": pull `from`
+       out, then splice it in front of (or after) its new neighbour */
+    const moved = (from, to, after) => {
+      const rest = orderIds.filter((_, i) => i !== from);
+      const at = rest.indexOf(orderIds[to]);
+      const cut = after ? at + 1 : at;
+      return [...rest.slice(0, cut), orderIds[from], ...rest.slice(cut)];
+    };
+    const mkEnv = () => {
+      const posted = [];
+      const env = freshEnv({ playlist, jsonInfo: infoDoc, radioDesk: true, embedded: true,
+        parent: { postMessage: (m) => posted.push(m) } });
+      return { env, posted };
+    };
+    /* geometry stub: row i occupies [i*40, i*40+40) so the dragover midpoint
+       math is really exercised (below-mid = drop after, above-mid = drop before) */
+    const stubRects = (rowsEl) => rowsEl.querySelectorAll('.row').forEach((r, i) => {
+      r.getBoundingClientRect = () => ({ top: i * 40, bottom: i * 40 + 40, height: 40 });
+    });
+
+    /* -- handles and row job ids -- */
+    const a = mkEnv();
+    await sleep(30);
+    stubRects(a.env.rowsEl);
+    const rows = a.env.rowsEl.querySelectorAll('.row');
+    let okGrip = true, okJob = true;
+    rows.forEach((row, i) => {
+      const g = row.querySelector('.drag-btn');
+      const shape = row.children.map((c) => c.className).join(',');
+      if (!g || shape !== 'track,drag-btn,info-btn,dl-btn,rm-btn'
+          || g.getAttribute('draggable') !== 'true' || g.getAttribute('type') !== 'button'
+          || g.getAttribute('aria-label') !== 'Drag to reorder') {
+        okGrip = false;
+        console.log(`    row ${i} shape=${shape} draggable=${g && g.getAttribute('draggable')}`);
+      }
+      if (row.dataset.jobId !== orderIds[i]) {
+        okJob = false; console.log(`    row ${i} jobId=${row.dataset.jobId} want ${orderIds[i]}`);
+      }
+    });
+    check(`all ${n} rows carry a draggable .drag-btn at position 2 (track,grip,info,dl,rm)`, okGrip);
+    check('row.dataset.jobId === that row\u2019s job_id (via norm(src))', okJob);
+    check('grip holds a 6-dot SVG',
+      rows[0].querySelector('.drag-btn').innerHTML.includes('ti-grip')
+      && (rows[0].querySelector('.drag-btn').innerHTML.match(/<circle/g) || []).length === 6);
+
+    /* -- drag row 0 and drop it after row 2 -- */
+    const dt = { effectAllowed: '', data: {}, setData(k, v) { this.data[k] = v; } };
+    let prevented = 0;
+    const noPrevent = () => { prevented++; };
+    const grip = (i) => a.env.rowsEl.querySelectorAll('.row')[i].querySelector('.drag-btn');
+    a.env.rowsEl.dispatch('dragstart', { target: grip(0), dataTransfer: dt });
+    check('dragstart marks the row dragging and sets effectAllowed/setData',
+      rows[0].classList.contains('dragging') && dt.effectAllowed === 'move'
+      && dt.data['text/plain'] === orderIds[0]);
+    a.env.rowsEl.dispatch('dragover', { target: rows[2], clientY: 2 * 40 + 35, preventDefault: noPrevent });
+    check('dragover below the midpoint marks drop-after on the target',
+      rows[2].classList.contains('drop-after') && !rows[2].classList.contains('drop-before'));
+    check('dragover calls preventDefault (else no drop)', prevented === 1);
+    check('dragover does not move the DOM', idOrder(a.env.rowsEl).join('\u0001') === orderIds.join('\u0001'));
+    a.env.rowsEl.dispatch('drop', { target: rows[2], clientY: 2 * 40 + 35, preventDefault: noPrevent });
+    const afterDrop = moved(0, 2, true);   // row 0 dropped after row 2
+    check('drop inserted the dragged row after the target',
+      idOrder(a.env.rowsEl).join('\u0001') === afterDrop.join('\u0001'), idOrder(a.env.rowsEl).join(','));
+    check('drag classes cleared after the drop',
+      !rows[0].classList.contains('dragging') && !rows[2].classList.contains('drop-after')
+      && !a.env.rowsEl.querySelector('.drop-before') && !a.env.rowsEl.querySelector('.drop-after'));
+    check('exactly one airadio:reorderTracks posted, ids in the new DOM order',
+      reorders(a.posted).length === 1 && reorders(a.posted)[0].ids.join('\u0001') === afterDrop.join('\u0001'),
+      JSON.stringify(a.posted));
+    a.env.rowsEl.dispatch('dragend', { target: grip(0) });
+    check('dragend after a drop posts no second message', reorders(a.posted).length === 1);
+
+    /* -- dragover above the midpoint marks drop-before -- */
+    const b = mkEnv();
+    await sleep(30);
+    stubRects(b.env.rowsEl);
+    const brows = b.env.rowsEl.querySelectorAll('.row');
+    b.env.rowsEl.dispatch('dragstart', { target: brows[3].querySelector('.drag-btn') });
+    b.env.rowsEl.dispatch('dragover', { target: brows[1], clientY: 1 * 40 + 5 });
+    check('dragover above the midpoint marks drop-before (not drop-after)',
+      brows[1].classList.contains('drop-before') && !brows[1].classList.contains('drop-after'));
+    b.env.rowsEl.dispatch('drop', { target: brows[1], clientY: 1 * 40 + 5 });
+    const beforeDrop = moved(3, 1, false);   // row 3 dropped before row 1
+    check('drop-before inserts before the target',
+      idOrder(b.env.rowsEl).join('\u0001') === beforeDrop.join('\u0001'),
+      idOrder(b.env.rowsEl).join(','));
+
+    /* -- dropping a row onto itself: nothing moves, nothing posted -- */
+    const c = mkEnv();
+    await sleep(30);
+    stubRects(c.env.rowsEl);
+    const crows = c.env.rowsEl.querySelectorAll('.row');
+    c.env.rowsEl.dispatch('dragstart', { target: crows[1].querySelector('.drag-btn') });
+    c.env.rowsEl.dispatch('dragover', { target: crows[1], clientY: 1 * 40 + 35 });
+    check('dragover over the dragged row marks nothing',
+      !crows[1].classList.contains('drop-after') && !crows[1].classList.contains('drop-before'));
+    c.env.rowsEl.dispatch('drop', { target: crows[1], clientY: 1 * 40 + 35 });
+    c.env.rowsEl.dispatch('dragend', { target: crows[1].querySelector('.drag-btn') });
+    check('drop onto itself posts nothing and keeps the order',
+      reorders(c.posted).length === 0
+      && idOrder(c.env.rowsEl).join('\u0001') === orderIds.join('\u0001'), JSON.stringify(c.posted));
+
+    /* -- dragover then dragend with no drop: nothing posted, marks cleared -- */
+    const d = mkEnv();
+    await sleep(30);
+    stubRects(d.env.rowsEl);
+    const drows = d.env.rowsEl.querySelectorAll('.row');
+    d.env.rowsEl.dispatch('dragstart', { target: drows[2].querySelector('.drag-btn') });
+    d.env.rowsEl.dispatch('dragover', { target: drows[5], clientY: 5 * 40 + 35 });
+    check('mid-drag: drop-after marked, dragging set',
+      drows[5].classList.contains('drop-after') && drows[2].classList.contains('dragging'));
+    d.env.rowsEl.dispatch('dragend', { target: drows[2].querySelector('.drag-btn') });
+    check('cancelled drag posts nothing', reorders(d.posted).length === 0);
+    check('cancelled drag clears dragging + drop marks',
+      !drows[2].classList.contains('dragging') && !d.env.rowsEl.querySelector('.drop-after'));
+    check('cancelled drag left the DOM order alone',
+      idOrder(d.env.rowsEl).join('\u0001') === orderIds.join('\u0001'));
+
+    /* -- a row whose info entry has no job_id: no grip, no dataset.jobId,
+          but info/dl stay (clone the fixture and drop one track's job_id) -- */
+    const k = n > 2 ? 2 : 0;
+    const noJobDoc = JSON.parse(JSON.stringify(infoDoc));
+    delete noJobDoc.tracks[k].job_id;
+    const noJobEnv = freshEnv({ playlist, jsonInfo: noJobDoc, radioDesk: true, embedded: true,
+      parent: { postMessage: () => {} } });
+    await sleep(30);
+    const noJobRows = noJobEnv.rowsEl.querySelectorAll('.row');
+    const targetRow = noJobRows.find((r) => {
+      const dl = r.querySelector('.dl-btn');
+      return dl && dl.getAttribute('href') === playlist[k].src;
+    });
+    check('track without job_id: row keeps .info-btn and .dl-btn',
+      !!targetRow && !!targetRow.querySelector('.info-btn') && !!targetRow.querySelector('.dl-btn'));
+    check('track without job_id: no .drag-btn and no dataset.jobId',
+      !!targetRow && !targetRow.querySelector('.drag-btn') && !targetRow.dataset.jobId);
+    check('track without job_id: no .rm-btn',
+      !!targetRow && !targetRow.querySelector('.rm-btn'));
+    check('the other ' + (n - 1) + ' rows still carry grips',
+      noJobRows.filter((r) => r !== targetRow).every((r) => !!r.querySelector('.drag-btn'))
+      && noJobRows.filter((r) => !!r.querySelector('.drag-btn')).length === n - 1);
+
+    /* -- length guard: a row we do not own loses its id mid-drag, then the
+          drop completes with one fewer id — commitReorder must post nothing -- */
+    const g = mkEnv();
+    await sleep(30);
+    stubRects(g.env.rowsEl);
+    const grows = g.env.rowsEl.querySelectorAll('.row');
+    g.env.rowsEl.dispatch('dragstart', { target: grows[0].querySelector('.drag-btn'), dataTransfer: dt });
+    grows[3].dataset.jobId = '';   // simulate a row the desk does not own
+    g.env.rowsEl.dispatch('dragover', { target: grows[2], clientY: 2 * 40 + 35, preventDefault: noPrevent });
+    g.env.rowsEl.dispatch('drop', { target: grows[2], clientY: 2 * 40 + 35, preventDefault: noPrevent });
+    check('length change mid-drag posts no airadio:reorderTracks',
+      reorders(g.posted).length === 0, JSON.stringify(g.posted));
+    check('length-change guard leaves no dragging/drop classes behind',
+      !grows.some((r) => r.classList.contains('dragging') || r.classList.contains('drop-after')
+        || r.classList.contains('drop-before')));
+
+    /* -- keyboard: ArrowDown / ArrowUp on a grip -- */
+    const e = mkEnv();
+    await sleep(30);
+    const erows = e.env.rowsEl.querySelectorAll('.row');
+    e.env.rowsEl.dispatch('keydown', { target: erows[2].querySelector('.drag-btn'), key: 'ArrowDown' });
+    const down = orderIds.slice();
+    [down[2], down[3]] = [down[3], down[2]];   // row 2 moved one step down
+    check('ArrowDown moves the row down one and posts the new order',
+      idOrder(e.env.rowsEl).join('\u0001') === down.join('\u0001')
+      && reorders(e.posted).length === 1 && reorders(e.posted)[0].ids.join('\u0001') === down.join('\u0001'),
+      idOrder(e.env.rowsEl).join(',') + ' ' + JSON.stringify(e.posted));
+    e.env.rowsEl.dispatch('keydown', { target: e.env.rowsEl.querySelector('.row').querySelector('.drag-btn'), key: 'ArrowUp' });
+    check('ArrowUp on the first row is a no-op (posts nothing)',
+      reorders(e.posted).length === 1 && idOrder(e.env.rowsEl).join('\u0001') === down.join('\u0001'));
+    e.env.rowsEl.dispatch('keydown', { target: e.env.rowsEl.querySelectorAll('.row')[1].querySelector('.drag-btn'), key: 'ArrowUp' });
+    const back = down.slice();
+    [back[0], back[1]] = [back[1], back[0]];   // the new first row moved back up
+    check('ArrowUp moves the row back up and posts again',
+      reorders(e.posted).length === 2
+      && reorders(e.posted)[1].ids.join('\u0001') === back.join('\u0001'),
+      JSON.stringify(e.posted));
+
+    /* -- no handles outside manage mode -- */
+    const plain = freshEnv({ playlist, jsonInfo: infoDoc });  // top-level, no RADIO_DESK
+    await sleep(30);
+    check('top-level page: no .drag-btn anywhere', plain.rowsEl.querySelectorAll('.drag-btn').length === 0);
+    const desk = freshEnv({ playlist, jsonInfo: infoDoc, radioDesk: true });  // RADIO_DESK, not embedded
+    await sleep(30);
+    check('RADIO_DESK but top-level: no .drag-btn', desk.rowsEl.querySelectorAll('.drag-btn').length === 0);
+    const local = freshEnv({ playlist, jsonInfo: infoDoc, radioDesk: true, embedded: true, search: '?local' });
+    await sleep(30);
+    check('?local in the desk: no .drag-btn', local.rowsEl.querySelectorAll('.drag-btn').length === 0);
   }
 
   console.log(`\n${passed} passed, ${failed} failed`);

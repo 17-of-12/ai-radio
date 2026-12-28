@@ -1011,21 +1011,43 @@ function ensureRadioFrame() {
 }
 
 /* The iframe's messages (player-info.js): open a job in the modal, open the
-   add-from-library picker, or remove a track from the player. The source
-   check keeps stray same-origin messages (other iframes, console) out. */
+   add-from-library picker, remove a track from the player, or accept a new
+   player order. The source check keeps stray same-origin messages (other
+   iframes, console) out. */
 window.addEventListener('message', ev => {
   if (ev.origin !== location.origin) return;
   if (ev.source !== ($('#radio-frame') || {}).contentWindow) return;
-  const d = ev.data || {};
+  onRadioFrameMessage(ev.data || {});
+});
+
+async function onRadioFrameMessage(d) {
   if (d.type === 'airadio:openJob' && d.id) openJobById(d.id);
   else if (d.type === 'airadio:browseLibrary') openLibraryPicker();
   else if (d.type === 'airadio:removeTrack' && typeof d.id === 'string') {
+    if (!state.radio.ids.length) await loadRadio();
     if (!state.radio.ids.includes(d.id)) return;
     setPublished(d.id, false)
       .then(() => { toast('removed from the player'); applyRadioUpdate(); })
       .catch(err => toast('player update failed: ' + err.message));
+  } else if (d.type === 'airadio:reorderTracks') {
+    if (!Array.isArray(d.ids)) return;
+    const ids = d.ids.map(String);
+    if (!state.radio.ids.length) await loadRadio();
+    const cur = state.radio.ids;
+    // the frame may only re-order what the desk already published — no adding,
+    // no dropping, no inventing ids
+    if (ids.length !== cur.length) return;
+    if ([...ids].sort().join('\u0001') !== [...cur].sort().join('\u0001')) return;
+    if (ids.every((id, i) => id === cur[i])) return;  // nothing moved
+    try {
+      await api('/api/radio/order', { method: 'POST', body: JSON.stringify({ ids }) });
+      await loadRadio();
+      toast('player order updated');
+      state.radioDirty = true;
+      await applyRadioUpdate();
+    } catch (err) { toast('player update failed: ' + err.message); }
   }
-});
+}
 
 async function openJobById(id) {
   let j = state.jobs.find(x => x.id === id);
@@ -1468,7 +1490,7 @@ function switchTab(name) {
   $$('.tabpage').forEach(p => p.classList.toggle('hidden', p.id !== 'tab-' + name));
   if (name === 'queue') pollJobs();
   if (name === 'library') { pollJobs(); loadRadio(); loadLibrary(); }
-  if (name === 'radio') ensureRadioFrame();
+  if (name === 'radio') { ensureRadioFrame(); loadRadio(); }
   if (name === 'roster' && state.setup && !state.setup.running) loadSetup();
 }
 
