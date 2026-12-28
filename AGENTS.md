@@ -38,6 +38,15 @@ contracts as stubs and prints the environment lines to start the app.
   stops startup when the app needs to read it.
 - **The player skips login by default.** To protect `/radio/` too, configure a password and set
   `RADIO_PUBLIC=0`. A separately hosted copy needs its own access controls.
+- **Default exposure rule: bandwidth is free, inference is not.** When planning what to
+  expose, leave anything that only serves bytes openable without a password — the exported
+  station (`/radio/`), its playlist and track files, cover images, the catalog and read-only
+  listings — because that costs only bandwidth the owner has to spare. Put the password in
+  front of everything that spends GPU time or changes state: music, cover and lyrics/title
+  generation, roster setup, adding artists, and publish/order/delete calls. On a
+  non-loopback bind, never leave an inference route reachable without auth. The preferred
+  posture is the app default: `/radio/` plays without login, the desk and every `/api/*`
+  route except `/api/me` answer 401 without the session cookie.
 - Keep credentials out of the checkout, command output and handoff notes. The app prints
   backend URLs at startup. Check what data will leave the machine before using a remote model.
 - On an existing install, check for queued or active work before a restart. Queued jobs resume.
