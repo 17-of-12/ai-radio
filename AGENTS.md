@@ -1,183 +1,163 @@
-# AGENTS.md — for the assistant helping someone run ai-radio
+# Working on ai-radio
 
-You are an AI coding assistant whose human has pointed you at this repository and asked for help
-getting ai-radio going. Read [README.md](README.md) first for what the app is. This file is about
-the part that needs a human decision: the model services.
+Start with the [walkthrough](README.md). Use [BACKENDS.md](BACKENDS.md) for the model
+APIs and [TODO.md](TODO.md) for open work.
 
-**Short version: the app runs with nothing. The generative parts need up to three model services.
-Never install software, download weights, start a service or open a port without asking the person
-you are working for first.**
+## Helping someone run the app
 
-## Ground rules
+Find out what they want to do before planning a model install.
 
-1. **Anything that changes their machine is a question before it is an action.** Installing packages
-   or containers, downloading model weights, starting a daemon, opening a firewall port, writing a
-   systemd unit — say what will happen, where it goes, roughly how large the download is and what
-   hardware it uses, then wait for a yes. "It seemed obvious" is not permission.
-2. **Ask where inference should run before you plan it.** Do not assume this machine has a GPU, and
-   do not assume it does not. Ask whether there is another machine on the network already serving
-   ComfyUI, an OpenAI-compatible LLM server, or anything music-shaped.
-3. **If they have no suitable GPU, say so plainly and let them pick** — point the app at a machine
-   that does, or a hosted endpoint, or run it catalog-and-player only. All three are fine outcomes.
-4. **Secrets stay out of the repository.** The desk password comes from `RADIO_PASSWORD` or a file
-   named by `RADIO_PASSWORD_FILE`; never commit either. `*.env` and `DEPLOY.md` are gitignored.
-5. **Do not edit `webapp/radio/assets/radio.js`.** It is a vendored, minified player bundle with no
-   source. Our own additions live in `webapp/radio/player-info.js` and `player-info.css`.
-6. **Python 3.9+ standard library only** — there is no requirements file and nothing to pip install
-   for the app itself. `ffmpeg` is the only external binary it expects (MP3 encoding).
-7. A render costs real GPU time (a 3:20 song is ~5–9 minutes on one card). Ask before queueing
-   anything long; a 15-second test render is the usual smoke test.
-
-## What is in the box
-
-| path | what it is |
+| Goal | What they need |
 | --- | --- |
-| `webapp/server.py` | the whole server — stdlib HTTP, the JSON API, the workers, the export |
-| `webapp/static/` | the single-page desk: Roster, Fusion, Covers, Queue, Library, Radio |
-| `webapp/radio/` | the app's copy of the player page (vendored `assets/radio.js` + `player-info.js/.css`) |
-| `webapp/add_artist.py` | the "+ add band" pipeline (MusicBrainz, iTunes, the LLM caption) |
-| `webapp/provision.py` | first-run provisioning: artist art, links, and the draft writeups |
-| `webapp/export_radio.py` | writes the Library's player playlist + tracks into `webapp/radio/` |
-| `fusion/` | the 22-artist catalog: `artists.jsonl`, `tracks.jsonl`, `pairings.jsonl`, `artist_meta.jsonl` + csv mirrors |
-| `BACKENDS.md` | the exact contracts for the three model services — read this before wiring |
-| `docs/` | the screenshots the README uses |
+| Browse the catalog, edit prompts or play local MP3s | Python 3.9+ and its standard library |
+| Render a song | A running [music service](BACKENDS.md#the-contract) |
+| Export MP3s to the player | `ffmpeg` with `libmp3lame` |
+| Generate covers | A compatible ComfyUI server and artwork for both artists |
+| Draft lyrics and titles with a model | A chat server. Without one, the app uses templates and text from the track. |
+| Add an artist | Internet access and a chat server to write the catalog entry |
 
-## Step 1 — run the app as it ships
+Ask only for missing details. Find out where inference should run and whether compatible
+services already exist. Get their base URLs. For a new install, confirm which machine and
+GPU you can use, available memory, where weights should live and whether the user wants
+a manual launch or a background service. If the hardware falls short, offer the editor
+and player on their own or a compatible service on another machine.
 
-It needs no models and no installs:
+The reference server configs, model download scripts and systemd units for all three
+services live in [backends/](backends/README.md) — start there instead of working out an
+install from scratch. With no GPU, `python3 backends/stubs/serve.py` runs all three
+contracts as stubs and prints the environment lines to start the app.
+
+### Before changing a machine
+
+- Get permission before installing software, downloading weights, writing configuration,
+  starting services or opening ports. Describe the host, paths, download size and hardware
+  involved. Check before starting a long render.
+- Keep the app on `127.0.0.1` unless the user wants network access. Discuss the bind address
+  and password before exposing it. For a password file, use `RADIO_PASSWORD_FILE` and mode
+  `0600`. A nonempty `RADIO_PASSWORD` takes precedence. An unreadable or empty password file
+  stops startup when the app needs to read it.
+- **The player skips login by default.** To protect `/radio/` too, configure a password and set
+  `RADIO_PUBLIC=0`. A separately hosted copy needs its own access controls.
+- Keep credentials out of the checkout, command output and handoff notes. The app prints
+  backend URLs at startup. Check what data will leave the machine before using a remote model.
+- On an existing install, check for queued or active work before a restart. Queued jobs resume.
+  A render in progress is marked failed. An interrupted Roster setup can resume automatically.
+
+## Check the editor first
+
+After approval, run this from the repository root. A fresh checkout needs no pip install.
 
 ```sh
 python3 webapp/server.py
-# ai-radio fusion desk on http://127.0.0.1:8310 (music=not configured image=not configured llm=not configured)
 ```
 
-Check it answers, then tell the human to open it:
+Open <http://127.0.0.1:8310>. The startup banner lists the configured URLs. It doesn't test them.
+In a second terminal, try the README pairing. These examples assume the default address and
+no password. If login is enabled, use the signed-in browser for the equivalent checks.
 
 ```sh
-curl -s http://127.0.0.1:8310/api/catalog | head -c 200   # the 22 artists
-```
+APP=http://127.0.0.1:8310
+curl -fsS "$APP/api/catalog" |
+  python3 -c 'import json, sys; print(len(json.load(sys.stdin)["artists"]), "catalog entries")'
 
-The Roster's first-run setup card fetches each band's cover art and their homepage / Wikipedia links
-from the open web. That needs an internet connection and nothing else — it is not the inference
-side, and it is fine to run when they ask for it.
-
-Ask the human two things now rather than guessing:
-
-- **Should this be reachable from other machines?** The default is loopback only (`RADIO_HOST`
-  defaults to `127.0.0.1`). If they want the LAN, that is `RADIO_HOST=0.0.0.0`, and the app will
-  warn when that is set without a password — ask whether they want one (`RADIO_PASSWORD_FILE`,
-  mode 0600) before you expose it.
-- **Which parts do they actually want?** Music, cover art, lyrics — or just the catalog and the
-  player? With no model services everything except the generative side still works.
-
-## Step 2 — ask about inference (before installing anything)
-
-Put these questions to the human in one short list and wait for the answers:
-
-1. Where should the model services run — this machine, another machine on the network, or a service
-   you already use?
-2. On any candidate machine: what GPU, and how much memory does it have? Is it yours to use?
-3. Do you already run any of these: ComfyUI, an OpenAI-compatible chat server (vLLM, llama.cpp,
-   ollama, LM Studio …), or an ACE Music / ACE-Step install? What URLs and ports?
-4. Is it OK to install software there and download the model weights? Where should they live?
-5. Do you want it as a background service (systemd or similar), or just a command you run by hand?
-
-Then plan only against the answers you got.
-
-### What the three services are
-
-| env var | service | what it does for the song |
-| --- | --- | --- |
-| `MUSIC_API` | **ACE Music V1 Flash**, HTTP API | renders the song from the caption and lyrics |
-| `IMAGE_API` | **FLUX.3 Image Klein**, behind a ComfyUI-compatible API | blends the two artists' cover art into the cover |
-| `LLM_API` + `LLM_MODEL` | any **OpenAI-compatible** chat server | writes lyrics, track titles, cover prompts, artist captions and draft writeups |
-
-All three are optional and independent: the desk works with none, some, or all of them, and tells
-you by name when a feature is missing its backend (`music backend not configured (set MUSIC_API)`).
-
-The exact request and response shapes, the ComfyUI node graph, the model file names, the
-`enable_thinking` quirk and stub recipes for testing without a GPU are in [BACKENDS.md](BACKENDS.md).
-Read it before wiring anything.
-
-### What is reasonable to expect
-
-- A 3:20 song renders in roughly 5–9 minutes on one GPU. The music backend is single-slot, and the
-  desk serialises renders itself.
-- A 1024² cover takes about a minute (16 steps, CFG 1.0).
-- The LLM only has to write a few hundred words at a time and look at two images for the cover
-  prompt — a 30B-class model on one GPU was plenty in the reference setup.
-
-If no machine has a suitable GPU: say so and ask what they would like to do. Pointing `MUSIC_API` /
-`IMAGE_API` / `LLM_API` at a hosted endpoint works exactly the same way; running catalog-and-player
-only is a valid answer too.
-
-## Step 3 — wire it, verify it, smoke-test it
-
-Set the env vars for the desk's process — in the shell that starts it, or in whatever environment
-file they use (ask before creating a systemd unit or a file under `/etc`):
-
-```sh
-export MUSIC_API=http://<music-host>:<port>
-export IMAGE_API=http://<image-host>:<port>
-export LLM_API=http://<llm-host>:<port>
-export LLM_MODEL=<the model name the server expects>
-```
-
-Reach each one before queueing any work:
-
-```sh
-curl -s "$MUSIC_API/v1/models"   | head -c 200     # or whatever health path it has
-curl -s "$IMAGE_API/system_stats" | head -c 200    # ComfyUI
-curl -s "$LLM_API/v1/models"      | head -c 200
-```
-
-Then one small end-to-end render through the desk's own API — 15 seconds, no lyrics:
-
-```sh
-curl -s -X POST http://127.0.0.1:8310/api/jobs/music \
+curl -fsS "$APP/api/fusion/suggest" \
   -H 'Content-Type: application/json' \
-  -d '{"caption":"Nerdcore hip hop over a crisp boom-bap beat, male rap lead, snare, synth bass","duration_sec":15,"seed":1,"steps":15,"a":"","b":""}'
-# -> {"job_id":"20261228-..."}
-
-curl -s http://127.0.0.1:8310/api/jobs/<job_id>     # status: queued -> rendering -> done | failed
+  -d '{"a":"The Stupendium","b":"The Cog is Dead","lead":"a"}'
 ```
 
-A failed job carries an `error` string naming what went wrong. A done job's MP3 is at
-`/api/audio/<job_id>.mp3`, the WAV at `/api/audio/<job_id>.wav`.
+The release has 22 catalog entries. Look for a nonempty `draft` mentioning banjo and accordion.
+Neither check contacts a model. To test local playback, open
+[the standalone player](http://127.0.0.1:8310/radio/?local) and choose a local MP3.
 
-## Env vars
+For artist links and art, use **Roster → start** when requested. This contacts public metadata
+and artwork services and can update catalog files.
 
-| var | default | what it does |
-| --- | --- | --- |
-| `PORT` | `8310` | listening port |
-| `RADIO_HOST` | `127.0.0.1` | bind address. Non-loopback without a password prints a warning |
-| `RADIO_PASSWORD` / `RADIO_PASSWORD_FILE` | — | optional login. Env wins; the file is fail-closed if unreadable or empty |
-| `MUSIC_API` | empty | text-to-music base URL |
-| `IMAGE_API` | empty | ComfyUI-compatible image base URL |
-| `LLM_API` | empty | OpenAI-compatible chat base URL |
-| `LLM_MODEL` | a Qwen-family default | the model name sent to `LLM_API` |
-| `DATA_DIR` | `webapp/data` | jobs, audio, covers, sessions, the player playlist |
-| `CATALOG_DIR` | the repo | where `fusion/` and `art/` live |
-| `ARCHIVE_DIR` | `~/.local/share/ai-radio/library` | a backup copy of finished tracks (archive the files) |
-| `RADIO_DIR` | `webapp/radio` | where the player's exported playlist and tracks are written |
-| `RADIO_PUBLIC` | `1` | serve `/radio/` without login even when a password is set; `0` gates it too |
+| Roster action | Request |
+| --- | --- |
+| Start or resume | `POST /api/setup/start` with `{}`. A running setup returns HTTP 409. |
+| Check progress | `GET /api/setup` returns `coverage`, `art_attempted`, `elapsed_s`, `eta_s` and `errors`. |
+| Stop | `POST /api/setup/stop` with `{}` |
 
-## Common follow-ups
+An artist can count as attempted even if no cover was found. Check `has_art` in
+`GET /api/catalog` for both artists before testing covers.
 
-- **First-run provisioning** — Roster → the setup card (or `POST /api/setup`): fetches cover art,
-  homepage/Wikipedia links, and asks the LLM for the short band writeups. `GET /api/setup` reports
-  coverage, `elapsed_s` and `eta_s`.
-- **Add a band** — Roster → "+ add band". Looks up MusicBrainz, pulls the art, writes the caption.
-- **Put a finished track in the player** — Library tab → add to player (or
-  `POST /api/radio/publish {"id":"<job_id>"}`). One listener is: the Radio tab embeds `/radio/`.
-- **Run the player-info self-test** — `node webapp/radio/test-player-info.js` (it is a node harness
-  over the companion module; no dependencies).
+## Check the requested services
 
-## When you are done, report
+Use [the service settings](BACKENDS.md#service-settings) for the app process. Set only the
+URLs the user wants, then start or restart the app with those values. Check each service's
+documented health route if it has one. A model list alone can't verify a render.
 
-- what you installed or changed (machine, paths), if anything;
-- which env vars were set and where they live;
-- the smoke-test result — the job id and its final status;
-- the URL the human should open.
+`python3 backends/check.py` checks whatever `MUSIC_API`, `IMAGE_API` and `LLM_API` are
+set (add `--render` for one real short render of each — ask first, it costs GPU time),
+and `python3 backends/smoke.py` drives a 15-second music job through the desk's own API.
+The manual checks below do the same things step by step.
 
-If something could not be done without their answer, say what you asked and stop there.
+- **Chat.** In **Fusion**, load the README pair and click **write lyrics**. In the response to
+  `POST /api/fusion/lyrics`, `source: "llm"` confirms a model response. A `draft` is the
+  fallback. Check its `error` field. A `starter` uses stored lyrics.
+- **Covers.** For an approved test in **Covers**, choose two artists with art. Check the job's
+  `status` and PNG. For a cover attached to a song, check `cover_status` and `cover_error`
+  separately from the audio result.
+- **Music.** For an approved short test, use the command below. It submits one 15-second
+  instrumental. Leaving out both artist names skips the cover request. If chat is configured,
+  the app may still request a title.
+
+```sh
+APP=http://127.0.0.1:8310
+JOB_ID=$(
+  curl -fsS "$APP/api/jobs/music" \
+    -H 'Content-Type: application/json' \
+    -d '{"caption":"Instrumental with a dry snare and synth bass","duration_sec":15,"seed":1,"steps":15}' |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["job_id"])'
+) && printf 'Job %s\n' "$JOB_ID"
+```
+
+Check the same job again until it finishes. Running the submission command again creates
+another job.
+
+```sh
+curl -fsS "$APP/api/jobs/$JOB_ID"
+```
+
+A job moves from `queued` to `rendering` and then `done` or `failed`. Read `error` on failure.
+For music, `done` means the WAV is ready at `/api/audio/{job_id}.wav`. The app finishes the
+title and MP3 separately. Check `/api/audio/{job_id}.mp3` if MP3 export matters.
+
+## Check the player
+
+Use **Library → add to player** on a track the user wants published. Check **Radio** after
+export.
+
+- `POST /api/radio/publish` with `{"id":"<job_id>"}` toggles membership. After a timeout, check `ids` in
+  `GET /api/radio/playlist` before retrying. A second successful request undoes the first.
+- `exporting: false` means the worker is idle. Verify the track is in `playlist.js` and the
+  MP3 exists in `tracks/`. Check the server log if an export didn't appear.
+
+For a static station, copy the player directory (`RADIO_DIR`, default `webapp/radio/`).
+The export includes captions, lyrics and artist links. Review them before publishing.
+
+## Editing the project
+
+| Area | Files |
+| --- | --- |
+| HTTP routes, workers, jobs and MP3 tags | [server.py](webapp/server.py) |
+| Editor, Library and embedded player controls | [static/](webapp/static/) |
+| Roster and catalog data | [provision.py](webapp/provision.py), [add_artist.py](webapp/add_artist.py), [write_about.py](webapp/write_about.py), [fusion/](fusion/) |
+| Player metadata and static export | [radio_info.py](webapp/radio_info.py), [export_radio.py](webapp/export_radio.py) |
+| Player controls and styling | [player-info.js](webapp/radio/player-info.js), [player-info.css](webapp/radio/player-info.css) |
+| Reference backend configs and scripts | [backends/](backends/README.md) |
+
+Keep the Python app compatible with Python 3.9 and the standard library. **Leave
+`webapp/radio/assets/radio.js` alone.** It's a minified third-party bundle. The editable player
+code lives alongside the page. Run its dependency-free test with Node from the repository root.
+
+```sh
+node webapp/radio/test-player-info.js
+```
+
+Check `git status` before handing off. Roster setup and export can change tracked files,
+including `fusion/artist_meta.jsonl` and `webapp/radio/playlist.js`. Keep local data out of
+unrelated commits. The [README](README.md) lists the app settings.
+
+Report the URL to open, what changed on each host, where settings live, which checks passed
+and any unresolved issue. Include job IDs and final states for renders you actually ran.

@@ -1,0 +1,18 @@
+[Unit]
+Description=ComfyUI (FLUX.3 Image Klein) for ai-radio
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Placeholders — adjust to your install:
+#   /opt/comfyui        the ComfyUI checkout (git tag v0.49.3)
+#   /opt/comfyui/venv   its virtualenv (pip install -r requirements.txt + your torch build)
+#   /srv/models         COMFYUI_MODELS_DIR: root holding diffusion_models/, text_encoders/, vae/
+Environment=COMFYUI_MODELS_DIR=/srv/models
+WorkingDirectory=/opt/comfyui
+ExecStart=/opt/comfyui/venv/bin/python /opt/comfyui/main.py --listen 127.0.0.1 --port 8200
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

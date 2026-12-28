@@ -1,0 +1,28 @@
+[Unit]
+Description=Radiance — Qwen4-35B-A3B OpenAI-compatible chat for ai-radio (reference)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Placeholders — adjust to your box:
+#   HIP_VISIBLE_DEVICES=<GPU_UUID>   the AMD GPU to pin (your GPU's UUID)
+#   --group-add 991 / 44             your render/video group GIDs
+#   -v /srv/models/rad:/models:ro    host dir holding radiance.yaml + the .rad model
+# On NVIDIA hosts use a CUDA-capable OpenAI server instead of this AMD image.
+ExecStart=/usr/bin/docker run --rm --name radiance-qwen4 \
+    --network=host \
+    --device=/dev/kfd --device=/dev/dri \
+    --group-add 991 --group-add 44 \
+    --ipc=host --shm-size=8g \
+    --ulimit memlock=-1:-1 \
+    --security-opt seccomp=unconfined \
+    -e HIP_VISIBLE_DEVICES=<GPU_UUID> \
+    -v /srv/models/rad:/models:ro \
+    --entrypoint /opt/radiance/bin/radiance \
+    stilldeadcode/radiance:2.12.1 \
+    --config /models/radiance.yaml
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

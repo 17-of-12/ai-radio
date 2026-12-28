@@ -1,383 +1,405 @@
-# BACKENDS — the ai-radio stack
+# Connecting models to ai-radio
 
-Everything an implementer needs to stand up (or stub) the three backends the
-fusion desk talks to: the **audio model** (ACE Music V1 Flash), the **image
-model** (FLUX.3 Image Klein through a ComfyUI-compatible API), and the **LLM**
-(OpenAI-compatible chat). Every request/response shape below is taken
-verbatim from `webapp/server.py` (and `webapp/add_artist.py`,
-`webapp/write_about.py`) — if a shape and the code disagree, the code wins.
+For a first song, start with [music](#music). Add [cover art](#cover-art) or
+[chat](#chat) when you need them. If you're working on the app without a GPU, you can
+[test the requests with stub responses](#testing-without-a-gpu).
 
-No internal hostnames or deployment values appear in this document; the
-operator's private runbook (`DEPLOY.md`, not shipped) has the live ones.
+The [Python app](webapp/server.py) calls services you run separately. This repository
+includes the clients and the ComfyUI graph. You supply the model files and servers.
+The reference server configs, model sources, download scripts and systemd units are in
+[backends/](backends/README.md); `python3 backends/check.py` checks a running service
+against the contracts below. Any service that implements them works.
 
-## Architecture
+## Service settings
 
-The desk (`webapp/server.py`) is one stdlib-only Python process. The three
-backends are optional, each behind an environment variable, and each is a
-plain-HTTP service the desk dials only when configured:
+Set these variables in the environment that starts `webapp/server.py`. Use base URLs
+without a trailing slash. The client adds the paths shown below.
 
-| env var | backend | used for | single-slot? |
-|---|---|---|---|
-| `MUSIC_API` | text-to-music (ACE Music V1 Flash) | rendering the fusion track (`music_worker`) | yes — the desk serialises renders itself |
-| `IMAGE_API` | ComfyUI-compatible image server (FLUX.3 Image Klein) | blending the two artists' cover art into the mashup cover (`image_worker`, `mashup_cover_thread`) | yes |
-| `LLM_API` + `LLM_MODEL` | OpenAI-compatible chat completions | lyrics, track titles, cover prompts, new-artist captions, artist writeups | n/a (calls are short) |
+| Variable | Default | What to supply |
+| --- | --- | --- |
+| `MUSIC_API` | Unset | A service that accepts `POST /v1/tasks/run` and returns a WAV in JSON |
+| `IMAGE_API` | Unset | A ComfyUI server with the nodes and model files used by the [cover workflow](#the-node-graph) |
+| `LLM_API` | Unset | A chat server that accepts `POST /v1/chat/completions` |
+| `LLM_MODEL` | `qwen4-35b-a3b` | The model ID your chat server expects |
 
-An empty value means "not configured" and the affected feature degrades
-instead of dialling a hardcoded host:
+For example, if the music service is listening on port 8000 of this machine, run this
+from the repository root.
 
-- no `MUSIC_API` — music jobs fail cleanly with
-  `music backend not configured (set MUSIC_API)`.
-- no `IMAGE_API` — cover jobs fail cleanly with
-  `image backend not configured (set IMAGE_API)`.
-- no `LLM_API` — lyrics fall back to a mechanical draft, track titles to the
-  first sung line, cover prompts to the built-in default, artist writeups to
-  a derived mechanical text, and *adding a new band* fails with
-  `LLM backend not configured (set LLM_API)` (the caption is essential to
-  adding an artist, so that one has no fallback).
+```sh
+MUSIC_API=http://127.0.0.1:8000 python3 webapp/server.py
+```
 
-Without all three the desk is still a working catalog + roster + player +
-job queue; it just can't render.
+The editor listens on port 8310 by default. The [README](README.md)
+lists the app's own port, password and storage settings.
 
-The render backends are single-slot, so the desk gives each one a serial
-worker thread (`MUSIC_Q` / `IMAGE_Q`) and never overlaps two renders on the
-same backend.
+**Choosing a server.** The clients don't send API keys or authorization headers. Use
+trusted endpoints. If a service requires authentication, account for it in your deployment.
+The app logs the configured URLs at startup, so keep credentials out of them.
 
-## Audio model — ACE Music V1 Flash
+## Music
 
-The reference audio backend is the open **ACE Music V1 Flash** stack (the
-`acemusic` CLI and its HTTP API). The exact serving wrapper used in the
-reference deployment lives outside this repo: **any service that implements
-the POST contract below satisfies the desk** — the desk only ever makes the
-one request described here.
-
-The model's own tooling (as named in the upstream prompting docs) is:
-
-- `acemusic run` — generate a song; the generation plan is shown as soon as it is written
-- `acemusic examples` — the built-in example prompts
-- `acemusic show ID --json` — inspect a generated song
-- `acemusic retake` — regenerate the tail of a song from a timestamp
+We use ACE Music V1 Flash, served in the reference deployment by
+[audio.cpp](https://github.com/0xShug0/audio.cpp) (`audiocpp_server`). The server config,
+the q8_0 weights download script and a systemd unit are in
+[backends/ace-music/](backends/ace-music/). If you have a different server or are writing
+an adapter, the request below is the one to implement.
 
 ### The contract
 
-The desk calls, synchronously:
+There are two requests in a render. Only the first returns a job ID.
 
+| Caller | Destination | What comes back |
+| --- | --- | --- |
+| Browser or script | `POST /api/jobs/music` on ai-radio | `{"job_id":"…"}` as soon as the app queues the job |
+| ai-radio worker | `POST /v1/tasks/run` on `MUSIC_API` | HTTP 200 with the finished audio in `audio` |
+
+For example, the [15-second test](AGENTS.md#check-the-requested-services) sends this
+JSON to **ai-radio**.
+
+```json
+{
+  "caption": "Instrumental with a dry snare and synth bass",
+  "duration_sec": 15,
+  "seed": 1,
+  "steps": 15
+}
 ```
-POST {MUSIC_API}/v1/tasks/run
-Content-Type: application/json
 
+The worker sends this JSON to **the music server**.
+
+```json
 {
   "model": "ace-music-flash",
   "request": {
-    "text": "<the fusion caption>",
+    "text": "Instrumental with a dry snare and synth bass",
     "options": {
-      "duration_sec": 200,
-      "seed": 42,
-      "num_inference_steps": 15,
-      "lyrics": "<section-tagged lyrics — only present when non-empty>"
+      "duration_sec": 15.0,
+      "seed": 1,
+      "num_inference_steps": 15
     }
   }
 }
 ```
 
-- `duration_sec` is a number of seconds (UI range 15–600).
-- `seed` is an integer (UI default 42).
-- `num_inference_steps` is an integer; the desk sends
-  `int(job['steps'] or 15)` (UI default 15, range 1–60).
-- `lyrics` is sent **only when non-empty** — an empty or absent `lyrics`
-  means instrumental.
+| App field | Field inside `request` | Rules |
+| --- | --- | --- |
+| `caption` | `text` | Required. The app trims surrounding whitespace. |
+| `lyrics` | `options.lyrics` | Optional string. An empty field is omitted for an instrumental. |
+| `duration_sec` | `options.duration_sec` | 15–600 seconds, default 200 |
+| `seed` | `options.seed` | Integer, default 42 |
+| `steps` | `options.num_inference_steps` | 1–60, default 15 |
 
-The backend must answer **HTTP 200 with JSON containing the rendered audio
-base64-encoded in `"audio"`**:
+The app keeps the artist names, lead selection and label with the job. It sends only the
+fields shown above to the music service. The optional lyrics go in `options.lyrics`,
+separate from `text`.
+
+Return HTTP 200 and `Content-Type: application/json`. Replace the placeholder with the
+base64 encoding of the complete WAV file, including its header.
 
 ```json
-{ "audio": "<base64 WAV>" }
+{"audio": "<base64 WAV>"}
 ```
 
-The desk reads only the `audio` field, decodes it and stores it as
-`DATA_DIR/audio/<job-id>.wav`.
+Keep the request open until the render finishes. An asynchronous server needs an adapter
+that waits for its result and returns the audio. A successful response with only a task ID
+will fail with `no audio field in response`.
 
-Timing and safety:
+### What happens while you wait
 
-- The call is synchronous and long-running. The desk uses a **1-hour client
-  timeout**; in the reference deployment a 3:20 song takes roughly
-  **5–9 minutes wall on one card**.
-- Before each render the desk TCP-probes the backend host (fail fast with
-  `music backend {MUSIC_API} unreachable — nothing was rendered` when it is
-  down), and a watchdog aborts the in-flight socket if the host stops
-  answering for two consecutive 20 s probes.
-- One render at a time: the desk serialises the queue itself.
+- One music job runs at a time. A 200-second song takes about 5–9 minutes on our setup.
+  The HTTP client uses a 3,600-second socket timeout.
+- The worker checks the host and port before rendering. Two consecutive failed checks
+  during a render, about 20 seconds apart, cause it to close the connection. Specify the
+  port explicitly for HTTPS, since the TCP check defaults to port 80.
+- Poll `GET /api/jobs/{job_id}` on **ai-radio**. A failed job has an `error` field.
+  On success the worker writes `DATA_DIR/audio/{job_id}.wav` and sets `status` to `done`.
+  Titling, MP3 encoding and archiving finish separately. The MP3 encoder uses `ffmpeg`
+  with `libmp3lame`.
+- Supplying both `a` and `b` on the app request also starts a cover attempt. A missing
+  image service can produce `cover_status: "failed"` on a successful song. For an
+  audio-only test, omit both names.
 
-### Caption format (what goes in `request.text`)
+### Writing prompts for ACE Music
 
-A song is made from two pieces of text: a **description** (the caption) of
-how it should sound, and optional **lyrics** with section tags. The model
-receives exactly:
+For the reference model, keep the caption and lyrics within 4,096 characters combined.
+That budget belongs to the model. The app checks that the caption is present but doesn't
+enforce the combined limit.
+
+For a catalog entry, aim for one paragraph of 200–450 characters. Name the style, voice
+or instrumental lead, a few instruments, how the energy changes and one detail about the
+mix. Describe the sound without naming an artist or song. A tempo feel works well here.
+
+> Brisk cabaret waltz with a low, conversational baritone. A plucked cello keeps time
+> while a wheezy accordion answers each line. The chorus opens up into close harmonies
+> and a stomping bass drum. Keep the room small enough to hear the keys click.
+
+Put section cues such as `[Chorus - Full Band, Stacked Harmonies]` in the lyrics field.
+Write each repeated chorus in full. The app's lyric prompt asks for original lines of
+roughly four to eight syllables. Empty or tag-only lyrics are treated as instrumental by
+the reference model.
+
+<details>
+<summary>Comparing a render with the ACE Music CLI</summary>
+
+The reference tooling combines the two text fields internally before planning the song.
+The HTTP client sends the fields separately. Don't paste the headings into the caption.
 
 ```text
 # Caption
-{your description}
+{description}
 
 # Lyric
-{your lyrics, each line stripped of leading and trailing spaces}
+{lyrics}
 ```
 
-It then writes a **plan** (tempo, key, metre, duration, language, its own
-restatement of the caption); everything after the plan follows the plan, so
-a song goes where its plan goes. Two limits apply:
+Use `acemusic examples` for sample inputs, `acemusic run` to see the plan and
+`acemusic show ID --json` to inspect a run. `acemusic retake` regenerates the ending
+from a timestamp. The Python app doesn't invoke these commands.
 
-- The description is required, and description + lyrics together may be at
-  most **4,096 characters**.
-- Lyrics that are empty, or contain only tags such as `[Intro]`, become
-  `[Instrumental]` — the song has no sung words.
+</details>
 
-Caption rules (the catalog ships one pre-written caption per artist;
-`add_artist.py` writes new ones in this shape):
+## Cover art
 
-1. **One paragraph, 200–450 characters, no line breaks.**
-2. **No artist names, band names or song titles** in the caption — describe
-   the sound, never name a reference artist.
-3. Order of content, roughly in order of effect:
-   1. *Genre and style*, specific ("dark cabaret waltz", "celtic punk" —
-      never bare "rock" or "electronic"); two or three style words, no
-      contradictions.
-   2. *Voice*: gender, register, manner — or the word "instrumental".
-   3. *Instruments*: the 3–5 that carry the sound, named plainly.
-   4. *Mood and how it moves* ("creeping menace that opens into a stomping
-      chorus").
-   5. *One production-texture phrase* ("dry close-mic'd room sound").
-4. Tempo is expressed as a feel ("waltz tempo"), not numbers — exact BPM is
-   a generation-time setting.
-5. No self-contradictions, no structure ("verse 1 is…") — structure belongs
-   in lyrics section tags, one energy arc maximum.
+The reference workflow uses FLUX.3 Image Klein in ComfyUI. It takes two JPEGs and
+produces a 1024 × 1024 PNG. Both artists need files in `CATALOG_DIR/art/`. Check
+`has_art` on each entry in `GET /api/catalog`. Use **Roster → start** to fetch missing art.
+The three model files and their Hugging Face sources are listed in
+[backends/comfyui/README.md](backends/comfyui/README.md), with a resumable download
+script and a systemd unit.
 
-Example (the shape every catalog caption follows):
+**Use a plain HTTP base URL at the server root** for `IMAGE_API`, for example
+`http://127.0.0.1:8188`. The upload code opens an HTTP connection directly to
+`/upload/image`. It ignores a URL path prefix and doesn't negotiate TLS.
 
-> "Steampunk gothic waltz: baroque string stabs and music-box celesta over a
-> driving industrial four-on-the-floor, hurdy-gurdy counter-melody. Male
-> baritone, theatrical and slightly sneering, doubled by a darker female
-> voice on the hook. Minor-key cabaret drama, brass-hall reverb, clockwork
-> percussion ticking under the verse."
+### Requests in order
 
-Lyrics use section tags with a short arrangement note after a dash —
-`[Chorus - Full Band, Stacked Harmonies]` — repeated choruses written out
-each time (the model sings only what is written). The desk's own lyrics
-system prompt (`LYRICS_SYSTEM` in `server.py`) encodes the same rules: 4–8
-syllables per line, original lyrics only, voices assigned in the section
-tags, total length fitted to `duration_sec`.
+| Step | Request | Expected response |
+| --- | --- | --- |
+| 1. Upload each JPEG | `POST /upload/image` as multipart form data with `image`, `type=input` and `overwrite=true` | HTTP 200 and `{"name":"first.jpg"}` for the first file. Use the returned names in nodes 4 and 5. |
+| 2. Submit the graph | `POST /prompt` with the graph as the value of `prompt` | HTTP 200 and `{"prompt_id":"p1"}` |
+| 3. Wait for the image | `GET /history/p1` every three seconds, for up to 900 seconds | An object keyed by the prompt ID, as shown below |
+| 4. Download the first image | `GET /view?filename=cover.png&type=output` | HTTP 200 and the PNG bytes |
 
-> The dev-tree file `ace_prompts/CAPTION_SPEC.md` (the batch-writer spec
-> for the full catalog corpus) is **not shipped** in this release; the rules
-> above are the complete self-contained version.
+The history parser looks for `status_str` equal to `success` with `status_completed`
+absent or null. A value of `true` in that second field can leave the app polling until
+timeout. A `status_str` of `error` fails the job immediately.
 
-## Image model — FLUX.3 Image Klein (ComfyUI-compatible API)
+```json
+{
+  "p1": {
+    "status": {"status_str": "success"},
+    "outputs": {
+      "11": {"images": [{"filename": "cover.png"}]}
+    }
+  }
+}
+```
 
-The reference image backend is **FLUX.3 Image Klein** (the step-distilled
-int8 variant), served behind a **ComfyUI-compatible API**. The cover
-workflow fuses the two artists' own cover art (the `art/<slug>.jpg` files
-fetched at first-run provisioning — both artists must have art on disk) into
-a single 1024×1024 cover.
-
-Files the graph loads (must exist in the server's model directories):
-
-| file | role |
-|---|---|
-| `flux3-image-klein-int8-convrot.safetensors` | UNET (`UNETLoader`) |
-| `qwen3vl_4b_int8_convrot.safetensors` | CLIP (`CLIPLoader`, `type: "flux3"`) |
-| `flux2-vae.safetensors` | VAE (`VAELoader`) |
+The client uses the first filename it finds in a nonempty `images` list. It doesn't pass
+a subfolder to `/view`.
 
 ### The node graph
 
-`comfy_graph(a_img, b_img, prompt, seed, steps)` in `server.py` builds
-exactly this (node ids and all inputs verbatim; `<…>` are the per-job
-values — `a_img`/`b_img` are the upload names from below, `seed`/`steps`
-default to 42/16):
+The filenames below are literal values in `comfy_graph()` in [server.py](webapp/server.py).
+Check that your server recognizes all three before submitting a job.
+
+| Loader | File |
+| --- | --- |
+| `UNETLoader` | `flux3-image-klein-int8-convrot.safetensors` |
+| `CLIPLoader` with type `flux3` | `qwen3vl_4b_int8_convrot.safetensors` |
+| `VAELoader` | `flux2-vae.safetensors` |
+
+The graph uses Euler with the simple scheduler, CFG 1.0 and denoise 1.0. The default
+seed is 42 and the default step count is 16. The reference setup took about 48 seconds
+per cover.
+
+<details>
+<summary>Expand the complete graph sent as the value of prompt</summary>
+
+The example uses the upload names `first.jpg` and `second.jpg`. Replace those, the
+prompt in node 6, and the seed and steps in node 9 for your own job.
 
 ```json
 {
-  "1":  { "class_type": "UNETLoader",
-          "inputs": { "unet_name": "flux3-image-klein-int8-convrot.safetensors",
-                      "weight_dtype": "default" } },
-  "2":  { "class_type": "CLIPLoader",
-          "inputs": { "clip_name": "qwen3vl_4b_int8_convrot.safetensors",
-                      "type": "flux3" } },
-  "3":  { "class_type": "VAELoader",
-          "inputs": { "vae_name": "flux2-vae.safetensors" } },
-  "4":  { "class_type": "LoadImage", "inputs": { "image": "<stored name of artist A's art>" } },
-  "5":  { "class_type": "LoadImage", "inputs": { "image": "<stored name of artist B's art>" } },
-  "6":  { "class_type": "CLIPTextEncode",
-          "inputs": { "text": "<cover prompt>", "clip": ["2", 0] } },
-  "12": { "class_type": "ConditioningZeroOut", "inputs": { "conditioning": ["6", 0] } },
-  "7":  { "class_type": "ReferenceMultiLatent",
-          "inputs": { "positive": ["6", 0], "negative": ["12", 0], "vae": ["3", 0],
-                      "resolution": "resize", "resolution.megapixels": 1.0,
-                      "images": { "image0": ["4", 0], "image1": ["5", 0] } } },
-  "8":  { "class_type": "EmptyFlux2LatentImage",
-          "inputs": { "width": 1024, "height": 1024, "batch_size": 1 } },
-  "9":  { "class_type": "KSampler",
-          "inputs": { "model": ["1", 0], "positive": ["7", 0], "negative": ["7", 1],
-                      "latent_image": ["8", 0], "seed": 42, "steps": 16, "cfg": 1.0,
-                      "sampler_name": "euler", "scheduler": "simple", "denoise": 1.0 } },
-  "10": { "class_type": "VAEDecode", "inputs": { "samples": ["9", 0], "vae": ["3", 0] } },
-  "11": { "class_type": "SaveImage",
-          "inputs": { "filename_prefix": "ai-radio-cover", "images": ["10", 0] } }
+  "1": {
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "flux3-image-klein-int8-convrot.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "2": {
+    "class_type": "CLIPLoader",
+    "inputs": {"clip_name": "qwen3vl_4b_int8_convrot.safetensors", "type": "flux3"}
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": {"vae_name": "flux2-vae.safetensors"}
+  },
+  "4": {"class_type": "LoadImage", "inputs": {"image": "first.jpg"}},
+  "5": {"class_type": "LoadImage", "inputs": {"image": "second.jpg"}},
+  "6": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "text": "Combine <ref_image_0> and <ref_image_1> in one painted scene. No text.",
+      "clip": ["2", 0]
+    }
+  },
+  "12": {
+    "class_type": "ConditioningZeroOut",
+    "inputs": {"conditioning": ["6", 0]}
+  },
+  "7": {
+    "class_type": "ReferenceMultiLatent",
+    "inputs": {
+      "positive": ["6", 0],
+      "negative": ["12", 0],
+      "vae": ["3", 0],
+      "resolution": "resize",
+      "resolution.megapixels": 1.0,
+      "images": {"image0": ["4", 0], "image1": ["5", 0]}
+    }
+  },
+  "8": {
+    "class_type": "EmptyFlux2LatentImage",
+    "inputs": {"width": 1024, "height": 1024, "batch_size": 1}
+  },
+  "9": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": ["1", 0],
+      "positive": ["7", 0],
+      "negative": ["7", 1],
+      "latent_image": ["8", 0],
+      "seed": 42,
+      "steps": 16,
+      "cfg": 1.0,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "denoise": 1.0
+    }
+  },
+  "10": {
+    "class_type": "VAEDecode",
+    "inputs": {"samples": ["9", 0], "vae": ["3", 0]}
+  },
+  "11": {
+    "class_type": "SaveImage",
+    "inputs": {"filename_prefix": "ai-radio-cover", "images": ["10", 0]}
+  }
 }
 ```
 
-### The API dance
+In node 7, `resolution.megapixels` is a literal key next to `resolution`.
+The `images` input is an object keyed by `image0` and `image1`. Node 12 zeros the
+negative conditioning.
 
-1. **Upload** each reference image (the artists' `art/<slug>.jpg` files):
+</details>
 
-   ```
-   POST {IMAGE_API}/upload/image
-   Content-Type: multipart/form-data
+### Where the cover prompt comes from
 
-   form fields:
-     image     = the file (Content-Type: image/jpeg)
-     type      = "input"
-     overwrite = "true"
-   → 200 {"name": "<stored name>"}
-   ```
+For an automatic cover, the app can send both JPEGs and style notes to a vision-capable
+chat server. The first image is `<ref_image_0>` and the second is `<ref_image_1>`. If
+chat is unavailable or rejects images, the built-in prompt asks for a single painted
+scene without lettering or a watermark. If the job already has a `cover_prompt`, the app
+uses it directly.
 
-   The returned `name` goes into the `LoadImage` nodes (ids 4 and 5).
+A standalone cover from **Covers** uses `POST /api/jobs/cover` with `a_slug`, `b_slug`
+and an optional `prompt`. Those jobs run through one image worker. Automatic song covers
+and retries use separate threads, so the image server can receive overlapping requests.
 
-2. **Queue** the graph:
+## Chat
 
-   ```
-   POST {IMAGE_API}/prompt        {"prompt": <graph>}
-   → 200 {"prompt_id": "<id>", ...}
-   ```
+Set `LLM_API` to the server root, omitting `/v1`. Set `LLM_MODEL` to a model the server
+actually serves. All five tasks use `POST /v1/chat/completions`. Only the cover prompt
+requires vision. The reference deployment served Qwen4-35B-A3B
+(https://huggingface.co/Qwen/Qwen4-35B-A3B) through Radiance; the sanitized config and unit
+are in [backends/llm/](backends/llm/).
 
-3. **Poll** history every 3 s (deadline 900 s):
-
-   ```
-   GET {IMAGE_API}/history/<prompt_id>
-   ```
-
-   Success is `history[id].status.status_completed is null` and
-   `history[id].status.status_str == "success"`;
-   `status_str == "error"` is a hard failure; no success within 900 s is a
-   timeout failure.
-
-4. **Fetch** the PNG — the first `images` list in `outputs` of the
-   successful run:
-
-   ```
-   GET {IMAGE_API}/view?filename=<outputs[].images[0].filename>&type=output
-   → 200 <PNG bytes>
-   ```
-
-### Wire-format gotchas
-
-- **Dynamic-combo inputs go flat**: `ReferenceMultiLatent`'s
-  `"resolution": "resize"` and `"resolution.megapixels": 1.0` are two
-  separate flat inputs in the JSON — not one nested object. Verify against
-  your server's `nodes/_io.py` if your ComfyUI build differs.
-- **Autogrow images** are a dict of lists: `"images": {"image0": [node, 0],
-  "image1": [node, 0]}` — not a list.
-- The negative conditioning is the zero-out of the same text-encode node
-  (id 12), matching the shipped FLUX.3 Klein templates.
-
-### Prompt convention and settings
-
-- `<ref_image_0>` / `<ref_image_1>` in the prompt text refer to the first /
-  second input image (FLUX.3 Klein multi-reference convention).
-- The cover prompt is written by the LLM (multimodal — it is shown both
-  reference artworks; see below) and, when the LLM is unavailable or fails,
-  the built-in default is used:
-
-  > "Create a single square album cover artwork that fuses `<ref_image_0>`
-  > and `<ref_image_1>` into one coherent scene, oil painting texture, no
-  > text, no lettering, no watermark"
-
-- Desk defaults: **steps 16, CFG 1.0, euler/simple, denoise 1.0**, 1024×1024.
-- Measured in the reference deployment: **~48 s for a 1024² render on a
-  Radeon PRO-class card**. The mashup cover is generated *while the music
-  renders* on the music backend (a parallel slot on the image box), so it
-  usually finishes long before the track does.
-
-## LLM — OpenAI-compatible chat
-
-The desk calls `POST {LLM_API}/v1/chat/completions` with:
+Here is the shape of a title request with shortened message text.
 
 ```json
 {
-  "model": "<LLM_MODEL>",
+  "model": "qwen4-35b-a3b",
   "max_tokens": 40,
   "temperature": 0.9,
-  "chat_template_kwargs": { "enable_thinking": false },
-  "messages": [ { "role": "system", "content": "..." },
-                { "role": "user", "content": "..." } ]
+  "chat_template_kwargs": {"enable_thinking": false},
+  "messages": [
+    {"role": "system", "content": "Return a short title."},
+    {"role": "user", "content": "An instrumental with dry snare and synth bass."}
+  ]
 }
 ```
 
-- The model name comes from `LLM_MODEL` (default `qwen4-35b-a3b`; the
-  reference deployment used `qwen4-35b-a3b`, a Qwen-family model).
-- **`"chat_template_kwargs": {"enable_thinking": false}` is sent on every
-  call.** The backend the desk was built against returns **empty content**
-  unless thinking is switched off, so the field is mandatory there. Other
-  OpenAI-compatible servers may not accept unknown top-level fields and will
-  400 — a request builder can drop the field in that case (the desk does
-  not: it sends it always).
-- The expected response is `choices[0].message.content` as **plain text**.
-  Where the model likes to wrap output in markdown fences, the desk strips
-  `^```[a-z]* … ```$` and, for captions/writeups, a leading `Caption:`-style
-  label and wrapping quotes.
+Return a nonempty string in `choices[0].message.content`.
 
-Capabilities needed:
+```json
+{"choices": [{"message": {"content": "Night Shift"}}]}
+```
 
-- plain text chat (lyrics, captions, titles, writeups);
-- **multimodal**: `image_url` parts carrying
-  `data:image/jpeg;base64,…` URIs (the cover-prompt writer shows it both
-  reference artworks);
-- `max_tokens` anywhere in 200–3000, `temperature` 0.7–0.9 (the desk sends
-  the values per call below).
+**If you get HTTP 400**, check whether the server accepts `chat_template_kwargs`.
+The client sends `enable_thinking: false` on every request because the reference model
+otherwise returned empty content. The app has no environment switch for this field.
+A server that rejects it needs a compatible adapter or a change to the request builders.
 
-### What each call asks for
+### Tasks and fallbacks
 
-| call | system prompt (in `server.py` / `add_artist.py` / `write_about.py`) | user message | `max_tokens` / `temperature` / timeout | fallback when the LLM is absent |
-|---|---|---|---|---|
-| lyrics (`lyrics_llm`) | `LYRICS_SYSTEM` | JSON: duration, target sung-line count, the A/B style brief, shared ground, lead/support, and the arranged caption (first 1200 chars, when given) | `min(3000, 400 + 3·dur)` / 0.9 / 120 s | mechanical `lyrics_draft` (short plain lines, one repeated hook, section tags) — `source: "draft"` |
-| track title (`generate_title`) | `TITLE_SYSTEM` — "Reply with ONE track title only: 2-6 words, Title Case, no quotation marks, … no artist names, no genre words" | JSON: caption (first 1500 chars) + lyrics (first 4000 chars, or "(instrumental — no lyrics)") | 40 / 0.9 / 60 s | first sung line (first 5 words, capitalised) → first 5 words of the caption, Title-cased → "A × B" → "Untitled" |
-| cover prompt (`cover_prompt_llm`) | `COVER_SYSTEM` — an art director writing one 60–110 word prompt that fuses the two shown reference artworks, starting with "Create", no text/watermark/artist names | multimodal content list: `FIRST reference <ref_image_0> — musical style: {style, family, color, mix}` + `image_url` (A's art as a `data:image/jpeg;base64,…` URI) + `SECOND reference <ref_image_1> …` + B's art + "Write the prompt now." | 400 / 0.9 / 180 s | the built-in `COVER_PROMPT` default (quoted in the image section above) |
-| new-artist caption (`caption_llm`, `add_artist.py`) | `CAPTION_SYSTEM` — one 200–450 char caption paragraph, genre colon description, no names (the caption rules of the audio section) | JSON: `artist_name_for_context_only`, `musicbrainz_genres`, `musicbrainz_tags`, `style_hint` | 220 / 0.8 / 120 s, up to 3 attempts (accepts 200–450 chars; truncates at 450) | **none** — the caption is essential; the add fails with `LLM backend not configured (set LLM_API)` |
-| artist writeup (`write_about.py`, used by provisioning's `about` step) | `ABOUT_SYSTEM` — 2–3 sentences, 200–450 chars, may name the artist, never invents biography not in `evidence_fact` (plus a member instruction for comma-credit names that do not read like an act) | JSON: artist, style, caption, trait axes, `titles[:8]`, `evidence_fact` | 260 / 0.7 / 120 s | mechanical "derived" writeup (style + caption, no invention), stored with `about_source: "derived"` instead of `"llm"` |
+| Task | Input | If chat is unavailable |
+| --- | --- | --- |
+| Lyrics | Duration, both artists' traits, lead and up to 1,200 caption characters | A template. Look for `source: "draft"` and `error` in the app response. Stored starter lyrics can bypass chat. |
+| Title | Up to 1,500 caption and 4,000 lyric characters | Up to five words from the first sung line, then the caption, artist pair or `Untitled` |
+| Cover prompt | Two JPEG data URLs in `image_url` parts, plus style notes | The built-in cover prompt |
+| New artist | Artist name, MusicBrainz genres and tags, optional hint | Adding the artist fails because a catalog caption is required. |
+| Artist description | Catalog facts, traits and reference titles | Text derived from those fields, marked `about_source: "derived"` |
 
-All five answer from `choices[0].message.content`; empty content is an error
-(the lyrics and cover-prompt paths raise, the writeup path falls back).
+<details>
+<summary>Token limits, temperatures and timeouts</summary>
 
-## Minimal stand-ins (testing without GPUs)
+| Function | Maximum tokens | Temperature | Timeout |
+| --- | --- | --- | --- |
+| `lyrics_llm` | `min(3000, 400 + int(3 * duration_sec))` | 0.9 | 120 s |
+| `generate_title` | 40 | 0.9 | 60 s |
+| `cover_prompt_llm` | 400 | 0.9 | 180 s |
+| `caption_llm` | 220 | 0.8 | 120 s per attempt |
+| `llm_about` | 260 | 0.7 | 120 s |
 
-To exercise the desk end-to-end without model boxes, point each env var at a
-tiny stub that satisfies exactly the fields the desk reads:
+The first three functions live in [server.py](webapp/server.py). For a new artist,
+[add_artist.py](webapp/add_artist.py) can try up to three times for a caption of
+200–450 characters. A transport error stops the attempt immediately. Roster descriptions
+come from [write_about.py](webapp/write_about.py).
 
-- **Music stub** — one route: `POST /v1/tasks/run` → HTTP 200
-  `{"audio": "<base64 of any short WAV>"}`. That is the whole contract.
-  (The desk also TCP-connects to the stub's host:port before rendering, so
-  the stub must accept connections.)
-- **Image stub** — four routes:
-  - `POST /upload/image` → `{"name": "<echo the uploaded filename>"}`
-  - `POST /prompt` → `{"prompt_id": "stub-1"}`
-  - `GET /history/stub-1` →
-    `{"stub-1": {"status": {"status_str": "success"}, "outputs": {"11": {"images": [{"filename": "stub.png", "subfolder": "", "type": "output"}]}}}}`
-  - `GET /view?filename=stub.png&type=output` → any PNG bytes
-- **LLM stub** — one route: `POST /v1/chat/completions` →
-  `{"choices": [{"message": {"role": "assistant", "content": "<canned text>"}}]}`
-  with non-empty content. For `add_artist` the canned caption must be
-  200–450 characters or the call is retried; the other paths accept any
-  non-empty text (fenced output is fine — the desk strips fences).
+</details>
 
-With all three stubs set the desk renders, "renders" a cover, writes lyrics
-and titles, and provisions writeups — fully offline except for the stubs.
+## Testing without a GPU
 
-## Environment variables
+To check that the editor works, use the [catalog and caption checks](AGENTS.md#check-the-editor-first).
+To test the workers, point only the services under test at local HTTP stubs. The three
+stubs are already written in [backends/stubs/serve.py](backends/stubs/serve.py):
+`python3 backends/stubs/serve.py` serves all three on 127.0.0.1 ports 9101 (music),
+9102 (image) and 9103 (chat) and prints the env lines; `python3 backends/check.py --render`
+then runs one round-trip of each. The shape each stub must answer:
 
-| env var | default | meaning |
-|---|---|---|
-| `MUSIC_API` | *(empty)* | text-to-music backend base URL; empty → music jobs fail with `music backend not configured (set MUSIC_API)` |
-| `IMAGE_API` | *(empty)* | image backend base URL; empty → cover jobs fail with `image backend not configured (set IMAGE_API)` |
-| `LLM_API` | *(empty)* | OpenAI-compatible chat backend base URL; empty → the per-feature fallbacks above, and add-artist refuses with `LLM backend not configured (set LLM_API)` |
-| `LLM_MODEL` | `qwen4-35b-a3b` | model name sent in every chat request |
+- **Music.** Serve the following script's JSON output at `POST /v1/tasks/run`. It produces
+  one second of silence in a valid WAV container. The stub must accept TCP connections
+  even when the client closes them without sending an HTTP request.
+- **Image.** Implement the four routes in [Requests in order](#requests-in-order). Return
+  the actual upload names, the same prompt ID in both responses and a valid PNG. The app
+  still checks for two local JPEGs before upload.
+- **Chat.** Return the [chat response](#chat) above. Use a 200–450 character paragraph
+  instead of a title to exercise new-artist captions. Artist lookup itself uses the internet.
 
-The full desk env surface (port, host, password, data/archive/catalog
-directories) is in the README; `DEPLOY.md` (private, not shipped) carries
-the reference deployment's values.
+```python
+import base64
+import io
+import json
+import wave
+
+buf = io.BytesIO()
+with wave.open(buf, "wb") as wav:
+    wav.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+    wav.writeframes(b"\x00\x00" * 8000)
+print(json.dumps({"audio": base64.b64encode(buf.getvalue()).decode("ascii")}))
+```
+
+A successful music test leaves a playable WAV in `DATA_DIR/audio/`. Use the job ID
+to check that file before troubleshooting MP3 encoding, covers or playlist export.
