@@ -47,6 +47,10 @@ contracts as stubs and prints the environment lines to start the app.
   non-loopback bind, never leave an inference route reachable without auth. The preferred
   posture is the app default: `/radio/` plays without login, the desk and every `/api/*`
   route except `/api/me` answer 401 without the session cookie.
+- **Pre-rendered demos are free.** Anything already rendered — demo audio, cover images,
+  an exported station copy, sample jobs — costs nothing to hand out. Publish and serve it
+  openly (README, demo sites, sample exports) without auth or approval friction; only a
+  fresh render costs GPU time.
 - Keep credentials out of the checkout, command output and handoff notes. The app prints
   backend URLs at startup. Check what data will leave the machine before using a remote model.
 - On an existing install, check for queued or active work before a restart. Queued jobs resume.
