@@ -1,0 +1,2074 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+"""ai-radio fusion desk — stdlib-only HTTP server.
+
+Serves the roster/fusion/covers UI and proxies three backends, each behind an
+env var (all optional — the desk runs without them; see the README):
+  music:  POST {MUSIC_API}/v1/tasks/run          (text-to-music, single slot)
+  image:  POST {IMAGE_API}/prompt                (ComfyUI cover generation)
+  llm:    POST {LLM_API}/v1/chat/completions     (OpenAI-compatible chat)
+
+Both render backends are single-slot, so each has a serial worker thread. Jobs
+are persisted to DATA_DIR/jobs.json; rendered audio lands in DATA_DIR/audio/,
+generated covers in DATA_DIR/covers/.
+
+Env:
+  PORT                default 8310
+  RADIO_HOST          bind address, default 127.0.0.1 (loopback)
+  RADIO_PASSWORD      if set, all routes require a login cookie (POST /api/login)
+  RADIO_PASSWORD_FILE password read from a file (fail closed); RADIO_PASSWORD wins
+  MUSIC_API           text-to-music backend base URL (empty = not configured)
+  IMAGE_API           image backend base URL (empty = not configured)
+  LLM_API             LLM backend base URL (empty = not configured)
+  LLM_MODEL           model name for the LLM backend
+  DATA_DIR            default <repo>/webapp/data
+  CATALOG_DIR         default <repo> (fusion/*.jsonl, art/*.jpg)
+  ARCHIVE_DIR         library backup dir, default ~/.local/share/ai-radio/library
+                      (wav/mp3/covers/meta copies)
+  RADIO_DIR           player dir, default <repo>/webapp/radio
+  RADIO_PUBLIC        serve /radio/ without auth (default on)
+"""
+import base64
+import csv
+import hashlib
+import http.client
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import threading
+import time
+import traceback
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import add_artist
+import provision
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.environ.get('CATALOG_DIR', os.path.dirname(HERE))
+DATA = os.environ.get('DATA_DIR', os.path.join(HERE, 'data'))
+RADIO_DIR = os.environ.get('RADIO_DIR', os.path.join(HERE, 'radio'))
+RADIO_PUBLIC = os.environ.get('RADIO_PUBLIC', '1').strip().lower() not in ('', '0', 'false', 'no', 'off')
+# Backends are opt-in: an empty value means "not configured" and the affected
+# feature fails with a friendly message instead of dialling a hardcoded host.
+MUSIC_API = os.environ.get('MUSIC_API', '')
+IMAGE_API = os.environ.get('IMAGE_API', '')
+LLM_API = os.environ.get('LLM_API', '').rstrip('/')
+LLM_MODEL = os.environ.get('LLM_MODEL', 'qwen4-35b-a3b')
+PORT = int(os.environ.get('PORT', '8310'))
+RADIO_HOST = os.environ.get('RADIO_HOST', '127.0.0.1')
+
+
+def _resolve_password():
+    """Password resolution: the RADIO_PASSWORD env wins; else the
+    RADIO_PASSWORD_FILE is read and stripped. A file that is set but unreadable
+    or empty is a hard failure — the desk must never silently start open."""
+    pw = os.environ.get('RADIO_PASSWORD', '').strip()
+    if pw:
+        return pw
+    pf = os.environ.get('RADIO_PASSWORD_FILE', '').strip()
+    if pf:
+        try:
+            with open(pf) as f:
+                pw = f.read().strip()
+        except OSError as e:
+            raise SystemExit(f'RADIO_PASSWORD_FILE {pf}: cannot read ({e}) — refusing to start')
+        if not pw:
+            raise SystemExit(f'RADIO_PASSWORD_FILE {pf}: empty — refusing to start')
+        return pw
+    return ''
+
+
+PASSWORD = _resolve_password()
+SESSION_COOKIE = 'radio_session'
+SESSIONS = set()
+
+# Login throttle: at most 5 failed logins per 60 s per IP — once an IP has
+# burned its quota inside the window, further attempts are rejected with 429
+# before the password is even checked. Old timestamps are pruned as we go so
+# the dict stays bounded; a successful login clears the IP entirely.
+LOGIN_FAILS = {}          # client ip -> [failure timestamps]
+LOGIN_MAX_FAILS = 5
+LOGIN_WINDOW_S = 60
+
+
+def _login_fails(ip):
+    """The IP's failure timestamps with the window pruned (empties are dropped)."""
+    now = time.time()
+    fails = [t for t in LOGIN_FAILS.get(ip, []) if now - t <= LOGIN_WINDOW_S]
+    if fails:
+        LOGIN_FAILS[ip] = fails
+    else:
+        LOGIN_FAILS.pop(ip, None)
+    return fails
+
+
+def login_throttled(ip):
+    """True when the IP already used its failure quota inside the window."""
+    return len(_login_fails(ip)) >= LOGIN_MAX_FAILS
+
+
+def login_fail(ip):
+    if len(LOGIN_FAILS) > 10000:  # IP-spray guard: keep the dict bounded by
+        # evicting the OLDEST entries (a blanket clear() would reset the
+        # throttle for every IP that was still inside its window)
+        keep = 9000
+        for k in sorted(LOGIN_FAILS, key=lambda k: LOGIN_FAILS[k][0])[:len(LOGIN_FAILS) - keep]:
+            LOGIN_FAILS.pop(k, None)
+    fails = _login_fails(ip)
+    fails.append(time.time())
+    LOGIN_FAILS[ip] = fails  # write back: the pruned list above is a local copy
+
+
+def login_clear(ip):
+    LOGIN_FAILS.pop(ip, None)
+
+for d in (DATA, os.path.join(DATA, 'audio'), os.path.join(DATA, 'covers'),
+          RADIO_DIR, os.path.join(RADIO_DIR, 'tracks'),
+          os.path.join(RADIO_DIR, 'assets', 'covers')):
+    os.makedirs(d, exist_ok=True)
+
+# Library backup: every rendered track is copied out of the app's data tree
+# into ARCHIVE (default ~/.local/share/ai-radio/library) — wav/, mp3/
+# (ID3-tagged), covers/, meta/. Deleting a job in the app only removes DATA_DIR
+# files; the library keeps its copy. ARCHIVE_DIR overrides the path.
+ARCHIVE = os.environ.get('ARCHIVE_DIR', os.path.expanduser('~/.local/share/ai-radio/library'))
+try:
+    for _sub in ('', 'audio', 'mp3', 'covers', 'meta'):
+        os.makedirs(os.path.join(ARCHIVE, _sub), exist_ok=True)
+except OSError as _e:
+    print(f'archive dir {ARCHIVE} unavailable ({_e}) — library backup disabled', flush=True)
+    ARCHIVE = None
+
+SESSIONS_FILE = os.path.join(DATA, 'sessions.json')
+
+
+def sessions_load():
+    """Sessions survive service restarts: the cookie is a 7-day token, so a
+    restart must not force every browser to log in again."""
+    global SESSIONS
+    try:
+        with open(SESSIONS_FILE) as f:
+            SESSIONS = set(json.load(f))
+    except Exception:
+        SESSIONS = set()
+
+
+def sessions_save():
+    try:
+        tmp = SESSIONS_FILE + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(sorted(SESSIONS), f)
+        os.replace(tmp, SESSIONS_FILE)
+    except Exception:
+        pass
+
+
+sessions_load()
+
+# ----------------------------------------------------------------- catalog ---
+
+def slug(name):
+    return re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-')[:80] or 'artist'
+
+
+def load_catalog():
+    artists = []
+    with open(os.path.join(REPO, 'fusion', 'artists.jsonl')) as f:
+        for line in f:
+            a = json.loads(line)
+            a['slug'] = slug(a['artist'])
+            artists.append(a)
+    tracks = []
+    with open(os.path.join(REPO, 'fusion', 'tracks.jsonl')) as f:
+        for line in f:
+            tracks.append(json.loads(line))
+    pairings = []
+    with open(os.path.join(REPO, 'fusion', 'pairings.jsonl')) as f:
+        for line in f:
+            pairings.append(json.loads(line))
+    art = {}
+    art_dir = os.path.join(REPO, 'art')
+    if os.path.isdir(art_dir):  # clean checkouts ship no art/ — never crash at import
+        for fn in os.listdir(art_dir):
+            if fn.endswith('.jpg') and os.path.getsize(os.path.join(art_dir, fn)) > 2000:
+                art[fn[:-4]] = fn
+    # link/attribution sidecar (fusion/artist_meta.jsonl), keyed by exact display name
+    meta = add_artist.read_meta(os.path.join(REPO, 'fusion'))
+    for a in artists:
+        m = meta.get(a['artist']) or {}
+        a['links'] = m.get('links') or {}
+        a['about'] = m.get('about') or ''
+        a['members'] = m.get('members') or []
+        a['mbid'] = a.get('mbid') or m.get('mbid') or ''
+    by_artist = {a['artist']: a for a in artists}
+    for t in tracks:
+        t['artist_rec'] = bool(t['artist'] in by_artist)
+    pairings.sort(key=lambda p: -p['overlap'])
+    return {'artists': artists, 'tracks': tracks, 'pairings': pairings, 'art': art}
+
+
+CATALOG = load_catalog()
+CATALOG_LOCK = threading.Lock()
+
+
+def refresh_art():
+    """Re-scan the live art/ directory into CATALOG['art'] (in place).
+
+    Provisioning (and add_artist) write art/<slug>.jpg while the server runs,
+    but load_catalog() only ran at import — without this, /api/catalog's
+    has_art/n_art and /api/artist's art field stay at the import-time snapshot
+    until a restart. The same >2000-byte rule as load_catalog: smaller files
+    are CAA/iTunes error placeholders. Rescan cost is one listdir + getsize
+    per file — the /api/setup poll already does a fresh disk coverage scan
+    per second, so this is the same order of work."""
+    art_dir = os.path.join(REPO, 'art')
+    art = {}
+    try:
+        entries = os.listdir(art_dir) if os.path.isdir(art_dir) else []
+    except OSError:
+        entries = []
+    for fn in entries:
+        if not fn.endswith('.jpg'):
+            continue
+        try:
+            if os.path.getsize(os.path.join(art_dir, fn)) > 2000:
+                art[fn[:-4]] = fn
+        except OSError:
+            continue  # vanished between listdir and getsize
+    # in-place so any reference held to CATALOG['art'] (e.g. a cover render
+    # that grabbed the dict at call time) sees the update
+    with CATALOG_LOCK:
+        CATALOG['art'].clear()
+        CATALOG['art'].update(art)
+    return art
+
+
+# The four arranged starter pairs from fusion/START_HERE.md, both lead
+# directions, verbatim. These are the gold-standard fusion captions.
+STARTERS = [
+    {
+        'a': 'Johnny Hollow', 'b': 'Unwoman', 'mode': 'compatible',
+        'note': 'Shared cello can blur into one sustained texture. Divide it by articulation.',
+        'try': 'Alibi and Written in Red',
+        'a_lead': ("Gothic chamber electronica with intimate female singing and sparse piano. "
+                   "A bowed cello answers each line with a falling three-note phrase. Loop those "
+                   "notes as short plucked offbeats under a low electronic kick. Keep the long "
+                   "bow strokes audible only in the vocal gaps."),
+        'b_lead': ("Cello darkwave with a clipped electronic pulse and a low, steady female "
+                   "melody. Layer a short bowed ostinato over the kick. Let a brittle piano "
+                   "imitate its accents while a whispered harmony holds the last note. Strip the "
+                   "drums away briefly to expose the same pattern in the room noise."),
+        'lyrics': ("[Verse 1 - Whispered Female Vocal, Cello and Sparse Piano]\n"
+                   "The house is quiet, the room is cold\n"
+                   "The candle gutters, the door is closed\n"
+                   "A low note hums beneath the floor\n"
+                   "And the dark comes calling at the door\n\n"
+                   "[Chorus - Female Lead, Cello, Piano and Electronic Pulse]\n"
+                   "Draw the bow and let it ring\n"
+                   "Give the dark a voice to sing\n"
+                   "Say my name and keep it here\n"
+                   "Nobody has to know we're here\n\n"
+                   "[Verse 2 - Female Lead, Brittle Piano, Bowed Ostinato]\n"
+                   "The piano answers from the hall\n"
+                   "The strings draw out and take it all\n"
+                   "A clipped pulse ticks beneath the skin\n"
+                   "And the long note pulls us in\n\n"
+                   "[Final Chorus - Female Lead with Whispered Harmony, Full Ensemble]\n"
+                   "Draw the bow and let it ring\n"
+                   "Give the dark a voice to sing\n"
+                   "Say my name and keep it here\n"
+                   "Nobody has to know we're here\n\n"
+                   "[Outro - Cello and Piano Fade]"),
+    },
+    {
+        'a': 'Professor Elemental', 'b': 'Van Canto', 'mode': 'contrast',
+        'note': 'The punchline and the vocal guitar riff share consonants. Keep the kit real and stop the choir from competing with rapid speech.',
+        'try': '',
+        'a_lead': ("Swinging boom bap with dry, quick British comic rap and a walking vocal bass. "
+                   "A chorus of low voices turns the final consonants of each punchline into a "
+                   "chugging guitar-like riff. Live drums keep the pocket unchanged while a clean "
+                   "high voice stretches that rhythm into a heroic refrain."),
+        'b_lead': ("Galloping vocal power metal with live drums, syllabic bass and a soaring clean "
+                   "duet. Cut the low choir to half-time for short spoken comic answers. Let the "
+                   "rapper anticipate the next downbeat and the choir repeat his accents in "
+                   "harmony. Keep the snare dry and central."),
+        'lyrics': ("[Verse 1 - Quick British Rap, Boom Bap Drums, Walking Vocal Bass]\n"
+                   "I woke up late in a right old state\n"
+                   "My airship's parked on the neighbour's gate\n"
+                   "I lost my hat and I lost my tea\n"
+                   "And the villain's got a monopoly\n\n"
+                   "[Chorus - Soaring Clean Duet, Galloping Live Drums, Syllabic Bass]\n"
+                   "Rise to the sky where the voices are one\n"
+                   "Follow the drum and the battle is won\n"
+                   "Rise to the sky and sound the alarm\n"
+                   "One for the chorus, one for the charm\n\n"
+                   "[Verse 2 - Quick British Rap, Dry Snare, Vocal Bass]\n"
+                   "There's a hole in the garden, a crack in the moon\n"
+                   "But I'll have it all fixed up by noon\n"
+                   "A pinch of pepper and a splint of wood\n"
+                   "I'll save the world like a gentleman should\n\n"
+                   "[Final Chorus - Soaring Clean Duet with Low Choir, Full Band]\n"
+                   "Rise to the sky where the voices are one\n"
+                   "Follow the drum and the battle is won\n"
+                   "Rise to the sky and sound the alarm\n"
+                   "One for the chorus, one for the charm"),
+    },
+    {
+        'a': 'Beats Antique', 'b': 'The HU', 'mode': 'contrast',
+        'note': 'Use the shared bowed-string attack. Give the low register to only one part at a time.',
+        'try': 'Egyptic and Wolf Totem',
+        'a_lead': ("Syncopated bass music with crisp darbuka rolls and finger cymbals. A plucked "
+                   "saz traces a short rising figure. A low throat chant repeats it in longer notes "
+                   "while the sub-bass rests. A bowed horsehead fiddle carries the same figure back "
+                   "across the beat in a rough sliding tone."),
+        'b_lead': ("Heavy Mongolian folk groove with low throat chant, ringing plucked strings and "
+                   "a bowed drone. Floor toms mark a broad marching pulse. Gradually replace their "
+                   "pickups with fast darbuka rolls, then let a violin bend the chant into a "
+                   "dancing answer over the same downbeat."),
+        'lyrics': ("[Verse 1 - Low Throat Chant, Darbuka Rolls and Finger Cymbals]\n"
+                   "Ride from the mountain, ride from the stone\n"
+                   "Ho, ho - the drum goes alone\n"
+                   "Under the sky with the wind in your hand\n"
+                   "Ho, ho - the fiddle and the sand\n\n"
+                   "[Chorus - Low Chant and Bowed Fiddle, Floor Toms March]\n"
+                   "Hey-ya, hey-ya, call the drum\n"
+                   "Hey-ya, hey-ya, everyone\n"
+                   "Hey-ya, hey-ya, call the drum\n"
+                   "Hey-ya, hey-ya, everyone\n\n"
+                   "[Verse 2 - Low Throat Chant, Plucked Tovshuur and Saz]\n"
+                   "The plucked string runs and the floor tom falls\n"
+                   "Ho, ho - the voice in the halls\n"
+                   "A bow on the string and a slide in the bend\n"
+                   "Ho, ho - we ride to the end\n\n"
+                   "[Final Chorus - Group Shout, Floor Toms and Full Band]\n"
+                   "Hey-ya, hey-ya, call the drum\n"
+                   "Hey-ya, hey-ya, everyone\n"
+                   "Hey-ya, hey-ya, call the drum\n"
+                   "Hey-ya, hey-ya, everyone"),
+    },
+    {
+        'a': 'Murder By Death', 'b': 'The Dirt Daubers', 'mode': 'compatible',
+        'note': 'Keep one picking pattern while shifting the emotional weight.',
+        'try': 'Shiola and Wayfaring Stranger',
+        'a_lead': ("Western noir ballad with a worn male baritone, low electric cello and a slow "
+                   "boot stomp. A bright banjo quietly outlines the cello notes in double time. "
+                   "Let the rolling pattern rise to the front between lines, with the cello holding "
+                   "a single dark note beneath it."),
+        'b_lead': ("Brisk old-time string band with bouncing upright bass, rolling banjo and close "
+                   "duet singing. After each refrain a low bowed cello stretches the banjo pickup "
+                   "into a descending answer. Let tremolo guitar color the last note while the "
+                   "picking continues at the same pace."),
+        'lyrics': ("[Verse 1 - Worn Male Baritone, Low Electric Cello, Slow Boot Stomp]\n"
+                   "The river runs black in the evening light\n"
+                   "The lantern is low and the moon is white\n"
+                   "A banjo rolls in the hollow dark\n"
+                   "And the cello bends like a low old bark\n\n"
+                   "[Chorus - Close Duet, Bouncing Upright Bass, Rolling Banjo]\n"
+                   "Way down low, way down long\n"
+                   "Sing it till the morning is gone\n"
+                   "Way down low, way down long\n"
+                   "One more verse of a lonesome song\n\n"
+                   "[Verse 2 - Close Duet, Rolling Banjo, Tremolo Guitar]\n"
+                   "There's a coat on the post and a light in the hall\n"
+                   "There's a name on the table and a crack in the wall\n"
+                   "I'll ride till the wheels and the years give out\n"
+                   "And the banjo rolls and the rain comes down\n\n"
+                   "[Final Chorus - Close Duet and Baritone, Full Band]\n"
+                   "Way down low, way down long\n"
+                   "Sing it till the morning is gone\n"
+                   "Way down low, way down long\n"
+                   "One more verse of a lonesome song\n\n"
+                   "[Outro - Cello and Banjo Fade, Boot Stomp]"),
+    },
+]
+
+# ------------------------------------------------------------ fusion draft ---
+
+def fusion_draft(a_name, b_name, lead='a'):
+    """Mechanical fusion caption from the structured trait fields. A draft for
+    the user to edit, not a finished caption — the starters show the target."""
+    by = {x['artist']: x for x in CATALOG['artists']}
+    a, b = by.get(a_name), by.get(b_name)
+    if not a or not b:
+        return ''
+    lead_rec, other = (a, b) if lead == 'a' else (b, a)
+    def join(field, rec, limit=4):
+        v = rec.get(field) or []
+        if isinstance(v, str):
+            v = [v]
+        return ', '.join(v[:limit])
+    # shared ground: prefer the curated pairing's shared traits, else intersect
+    # the trait keyword fields (not the QC review flags).
+    shared = []
+    for p in CATALOG['pairings']:
+        if {p['anchor'], p['partner']} == {a_name, b_name}:
+            shared = [s.split(':', 1)[1] for s in p.get('shared', [])]
+            break
+    if not shared:
+        for field in ('family', 'voice', 'instruments', 'groove', 'color', 'mix'):
+            va = set(a.get(field) or []) if isinstance(a.get(field), list) else {a.get(field)} if a.get(field) else set()
+            vb = set(b.get(field) or []) if isinstance(b.get(field), list) else {b.get(field)} if b.get(field) else set()
+            shared += sorted(va & vb)
+    groove = join('groove', other, 2) or 'steady'
+    voice = ' '.join((lead_rec.get('voice') or [])[:2]) or 'clean'
+    voice = ' '.join(v for v in voice.split() if v != 'instrumental') or 'instrumental'
+    lead_word = f'{voice} lead vocal' if voice != 'instrumental' else 'instrumental lead'
+    draft = (f"{lead_rec['style']}: {lead_word}, "
+             f"{join('instruments', lead_rec)} carrying the melody. "
+             f"{other['style']} counterpoint from the {join('family', other, 2)} side — "
+             f"{groove} pulse, {join('instruments', other)} answering "
+             f"between phrases. ")
+    if shared:
+        draft += f"Shared ground: {', '.join(shared[:5])}. "
+    mix = join('mix', lead_rec, 2)
+    col = join('color', lead_rec, 2)
+    if mix and col:
+        draft += f'Mix: {mix}, {col} color.'
+    elif mix:
+        draft += f'Mix: {mix}.'
+    elif col:
+        draft += f'{col} color.'
+    return draft
+
+
+def lyrics_draft(a_name, b_name, lead='a'):
+    """Mechanical fallback lyric when the local writer is unreachable. Short
+    plain lines + a repeated hook, the shape proven in the pi-dispatch runs.
+    The real writer is qwen4 via lyrics_llm(); starters carry written lyrics."""
+    by = {x['artist']: x for x in CATALOG['artists']}
+    a, b = by.get(a_name), by.get(b_name)
+    if not a or not b:
+        return ''
+    lead_rec, other = (a, b) if lead == 'a' else (b, a)
+
+    def vals(rec, field, n=2):
+        v = rec.get(field) or []
+        if isinstance(v, str):
+            v = [v]
+        return [x for x in v if x != 'instrumental'][:n]
+
+    voice = ' '.join(vals(lead_rec, 'voice', 2)) or 'clean'
+    if not vals(lead_rec, 'voice') and not vals(other, 'voice'):
+        return ''
+    adj = (vals(lead_rec, 'color', 1) or ['long'])[0]
+    adj = {'melancholic': 'long', 'brooding': 'heavy', 'haunting': 'hollow',
+           'hypnotic': 'slow', 'ethereal': 'pale', 'theatrical': 'loud',
+           'defiant': 'loud', 'playful': 'light', 'comic': 'light',
+           'rowdy': 'loud', 'cinematic': 'wide', 'intimate': 'quiet'}.get(adj, adj)
+    insts = (vals(lead_rec, 'instruments', 1) + vals(other, 'instruments', 1)
+             + vals(lead_rec, 'instruments', 2)[1:2] + ['drums'])
+    i1, i2 = insts[0], insts[1] if len(insts) > 1 else 'drums'
+    return (
+        f"[Verse 1 - {voice} vocal, {i1} and {i2}]\n"
+        f"The {adj} night is coming down\n"
+        f"I hear the {i1} call my name\n"
+        f"Every road leads back around\n"
+        f"Nothing here will stay the same\n\n"
+        f"[Chorus - {voice} vocal, full band]\n"
+        f"{i1} and {i2}, hold the sound\n"
+        f"Turn the {adj} night around\n"
+        f"{i1} and {i2}, hold the sound\n"
+        f"Turn the {adj} night around\n\n"
+        f"[Verse 2 - {voice} vocal, {i1} and {i2}]\n"
+        f"Let the {i2} carry the weight\n"
+        f"Count the hours, count the days\n"
+        f"Say the word and seal the fate\n"
+        f"We are not the ones who fade\n\n"
+        f"[Final Chorus - {voice} vocal, stacked harmonies]\n"
+        f"{i1} and {i2}, hold the sound\n"
+        f"Turn the {adj} night around\n"
+        f"{i1} and {i2}, hold the sound\n"
+        f"Turn the {adj} night around")
+
+
+LYRICS_SYSTEM = """You write original song lyrics for a text-to-music model. Output ONLY the lyrics. No title, no commentary, no markdown fences.
+
+FORMAT
+- Each section line: [Tag - who sings, instruments]. Example: [Verse 1 - Whispered Female Vocal, Cello and Piano]. Tag names: Intro, Verse 1, Verse 2, Chorus, Bridge, Final Chorus, Outro, plus [Cello Solo - ...] style instrumental tags.
+- Write every repeated chorus out in full; the model sings only what is written.
+- Parentheses are only for sung backing vocals like (aah) or (hey, hey). Never put a genre label or style word in parentheses.
+- Use blank lines between sections.
+
+LINES
+- 4 to 8 syllables per line. Never more than 10. One phrase per line, singable.
+- Rhyme AABB or ABAB where it fits naturally.
+- Hook first: the chorus must repeat one clear memorable line.
+
+CONTENT
+- Original lyrics only. Never reuse an existing song title or lyric line; never write an artist name.
+- Match the genre, instruments and mood from the artist data.
+- Assign the voices in the section tags: the lead voice carries verses and chorus; the second voice answers in its own verse or joins the chorus.
+- Total length must fit the duration: about {lo}-{hi} sung lines for {dur:.0f} seconds. Include an intro or outro instrument tag so the vocal has room."""
+
+
+def lyrics_llm(a_name, b_name, lead, duration_sec, caption=''):
+    """Ask the LLM backend (LLM_API) for original lyrics.
+    Returns (text, source). Falls back to lyrics_draft on any failure."""
+    if not LLM_API:
+        raise RuntimeError('LLM backend not configured (set LLM_API)')
+    by = {x['artist']: x for x in CATALOG['artists']}
+    a, b = by.get(a_name), by.get(b_name)
+    if not a or not b:
+        raise ValueError('unknown artist')
+    lead_rec, other = (a, b) if lead == 'a' else (b, a)
+    dur = float(duration_sec or 200)
+    lo, hi = max(4, round(dur / 7)), max(8, round(dur / 5.2))
+
+    def brief(rec):
+        return {k: rec.get(k) for k in ('style', 'voice', 'instruments', 'family', 'color', 'mix', 'groove')}
+
+    shared = []
+    for p in CATALOG['pairings']:
+        if {p['anchor'], p['partner']} == {a_name, b_name}:
+            shared = [s.split(':', 1)[1] for s in p.get('shared', [])]
+            break
+    info = {
+        'duration_seconds': dur,
+        'target': f'{lo}-{hi} sung lines total (each repeated chorus counts)',
+        'fusion': {
+            'A': brief(a), 'B': brief(b), 'shared_ground': shared,
+            'lead': f'{lead_rec["artist"]} leads',
+            'support': f'{other["artist"]} is the counterpoint',
+        },
+    }
+    if caption:
+        info['artist_data_note'] = 'voice traits above name who sings; caption below is the arranged musical brief'
+        info['caption'] = caption[:1200]
+    body = {
+        'model': LLM_MODEL,
+        'max_tokens': min(3000, 400 + int(dur * 3)),
+        'temperature': 0.9,
+        'chat_template_kwargs': {'enable_thinking': False},
+        'messages': [
+            {'role': 'system', 'content': LYRICS_SYSTEM.format(lo=lo, hi=hi, dur=dur)},
+            {'role': 'user', 'content': json.dumps(info)},
+        ],
+    }
+    status, data = http_json('POST', LLM_API + '/v1/chat/completions', body, timeout=120)
+    if status != 200:
+        raise RuntimeError(f'llm HTTP {status}')
+    msg = json.loads(data)['choices'][0]['message']
+    text = (msg.get('content') or '').strip()
+    if text.startswith('```'):
+        text = re.sub(r'^```[a-z]*\s*|\s*```$', '', text).strip()
+    if not text:
+        raise RuntimeError('llm returned empty content')
+    return text, LLM_MODEL
+
+# ------------------------------------------------------------------ jobs -----
+
+JOBS_LOCK = threading.Lock()
+JOBS = {}
+JOBS_FILE = os.path.join(DATA, 'jobs.json')
+MUSIC_Q, IMAGE_Q = [], []
+
+
+def jobs_load():
+    global JOBS
+    try:
+        with open(JOBS_FILE) as f:
+            JOBS = json.load(f)
+        if not isinstance(JOBS, dict):
+            raise ValueError('jobs.json: not a job map')
+        for j in JOBS.values():
+            if j.get('status') == 'rendering':
+                j['status'] = 'failed'
+                j['error'] = 'interrupted by server restart'
+    except FileNotFoundError:
+        JOBS = {}
+    except (ValueError, KeyError, OSError) as e:
+        # a corrupt store must not kill boot: move it aside and start empty
+        print(f'jobs.json unreadable ({type(e).__name__}: {e}) — moved to '
+              f'{JOBS_FILE}.corrupt, starting with an empty job store', flush=True)
+        try:
+            os.replace(JOBS_FILE, JOBS_FILE + '.corrupt')
+        except OSError:
+            pass
+        JOBS = {}
+
+
+def jobs_save():
+    tmp = JOBS_FILE + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(JOBS, f, indent=1)
+    os.replace(tmp, JOBS_FILE)
+
+
+def job_new(kind, fields):
+    jid = time.strftime('%Y%m%d-%H%M%S-') + secrets.token_hex(3)
+    job = {'id': jid, 'kind': kind, 'status': 'queued', 'created': time.time(), **fields}
+    with JOBS_LOCK:
+        JOBS[jid] = job
+        jobs_save()
+    return jid
+
+
+def job_update(jid, **fields):
+    with JOBS_LOCK:
+        job = JOBS.get(jid)
+        if job is None:
+            # deleted while the worker was rendering: skip rather than raise
+            # KeyError — an uncaught one here kills the worker thread for good
+            return
+        job.update(fields)
+        jobs_save()
+
+
+# ------------------------------------------------------------- library -----
+
+def track_title(job):
+    t = (job.get('label') or job.get('title') or '').strip()
+    if not t and job.get('a') and job.get('b'):
+        t = f"{job['a']} × {job['b']}"
+    return t or 'untitled'
+
+
+TITLE_SYSTEM = (
+    'You name generated songs. Reply with ONE track title only: 2-6 words, Title Case, '
+    'no quotation marks, no trailing punctuation, no artist names, no genre words, no explanation. '
+    'Derive the title from the lyrics; if the lyrics are empty (instrumental), from the caption.')
+
+
+def generate_title(job):
+    """Ask qwen4 for a track title based on the lyrics (or the caption when instrumental);
+    falls back to a mechanical title from the first sung line."""
+    lyrics = (job.get('lyrics') or '').strip()
+    caption = (job.get('caption') or '').strip()
+    info = {'caption': caption[:1500],
+            'lyrics': lyrics[:4000] if lyrics else '(instrumental — no lyrics)'}
+    body = {'model': LLM_MODEL, 'max_tokens': 40, 'temperature': 0.9,
+            'chat_template_kwargs': {'enable_thinking': False},
+            'messages': [{'role': 'system', 'content': TITLE_SYSTEM},
+                         {'role': 'user', 'content': json.dumps(info)}]}
+    try:
+        if not LLM_API:
+            raise RuntimeError('LLM backend not configured (set LLM_API)')
+        status, data = http_json('POST', LLM_API + '/v1/chat/completions', body, timeout=60)
+        if status != 200:
+            raise RuntimeError(f'llm HTTP {status}')
+        t = (json.loads(data)['choices'][0]['message'].get('content') or '').strip()
+        t = t.splitlines()[0].strip().strip('"\'').rstrip('.').strip() if t else ''
+        t = re.sub(r'\s+', ' ', t)
+        if 2 <= len(t) <= 64:
+            return t
+    except Exception:
+        pass
+    for line in lyrics.splitlines():
+        s = line.strip()
+        if s and not s.startswith('['):
+            words = s.split()[:5]
+            return ' '.join([words[0].capitalize()] + words[1:])
+    if caption:
+        return ' '.join(caption.split()[:5]).rstrip('.,:;').title()
+    if job.get('a') and job.get('b'):
+        return f"{job['a']} × {job['b']}"
+    return 'Untitled'
+
+
+def _attribution_of(name):
+    """Resolve a display credit to its sidecar attribution (links/about/members), or None.
+    Exact catalog/sidecar match first; a comma credit falls back to per-component
+    catalog records (the same tolerance the UI and the radio exporter use)."""
+    if not name:
+        return None
+    by = {x['artist']: x for x in CATALOG['artists']}
+    rec = by.get(name)
+    if rec and (rec.get('links') or rec.get('about') or rec.get('members')):
+        return {'links': rec.get('links') or {}, 'about': rec.get('about') or '',
+                'members': rec.get('members') or []}
+    if ',' in name:
+        members = []
+        for comp in (c.strip() for c in name.split(',')):
+            r = by.get(comp)
+            if r and (r.get('links') or r.get('about')):
+                members.append({'name': comp, 'links': r.get('links') or {},
+                                'about': r.get('about') or ''})
+        if members:
+            return {'links': {}, 'about': '', 'members': members}
+    return None
+
+
+def attribution_tag_pairs(job):
+    """TXXX metadata for the extended artist attribution (the same links and writeups
+    the desk UI and the radio overlay show): artist_<side>_<link key>, _about, and a
+    one-line _members summary for comma credits."""
+    out = []
+    for side, key in (('a', 'artist_a'), ('b', 'artist_b')):
+        info = _attribution_of(job.get(side) or '')
+        if not info:
+            continue
+        for k, v in (info.get('links') or {}).items():
+            if v:
+                out.append((f'{key}_{k}', v))
+        if info.get('about'):
+            out.append((f'{key}_about', info['about']))
+        members = info.get('members') or []
+        if members:
+            bits = []
+            for m in members:
+                n = m.get('name') or m.get('artist') or ''
+                lnk = (m.get('links') or {})
+                url = lnk.get('homepage') or lnk.get('wikipedia') or ''
+                bits.append(f'{n} — {url}' if url else n)
+            out.append((f'{key}_members', ' | '.join(bits)))
+    return out
+
+
+def standard_attribution(job):
+    """Band attribution in the standard ID3 frames a plain player / file manager
+    actually shows (TXXX custom frames are invisible to GStreamer and most viewers).
+    Returns a list of (key, value) pairs: genre (the fusion's style phrase),
+    composer (the two source bands — the inspiration credit), a WOAR official
+    artist webpage for the lead side, and the band homepage links appended to
+    the comment."""
+    out = []
+    a, b = job.get('a') or '', job.get('b') or ''
+    cap = (job.get('caption') or '').strip()
+    if cap:
+        genre = cap.split(':', 1)[0].strip() if ':' in cap[:120] else cap.split('.', 1)[0].strip()
+        if genre:
+            out.append(('genre', genre[:90]))
+    bands = [x for x in (a, b) if x]
+    if bands:
+        out.append(('composer', '; '.join(bands)))
+    links = []
+    home = {}
+    for side, name in (('a', a), ('b', b)):
+        info = _attribution_of(name)
+        if not info:
+            continue
+        lk = info.get('links') or {}
+        url = lk.get('homepage') or lk.get('wikipedia') or ''
+        if url:
+            home[side] = url
+            links.append(f'{name} — {url}')
+    if links:
+        out.append(('comment_links', ' · '.join(links)))
+    lead = job.get('lead') if job.get('lead') in ('a', 'b') else 'a'
+    woar = home.get(lead) or home.get('a') or home.get('b')
+    if woar:
+        out.append(('WOAR', woar))
+    return out
+
+
+def mp3_tag_args(job):
+    """ID3 metadata written into the MP3: title, artist, lyrics (USLT frame), caption,
+    the render settings as TXXX frames (job id, seed, steps, duration, lead, artists),
+    the band attribution in standard frames (genre / composer / WOAR / comment links),
+    and the extended artist attribution (homepage/wikipedia/... links + writeups)."""
+    jid = job.get('id') or ''
+    a, b = job.get('a') or '', job.get('b') or ''
+    dur = job.get('duration_sec')
+    bits = [f'job {jid}']
+    if job.get('lead'):
+        bits.append(f"lead {str(job['lead']).upper()}")
+    if job.get('seed') is not None:
+        bits.append(f"seed {job['seed']}")
+    bits.append(f"steps {job.get('steps') or 15}")
+    if dur:
+        bits.append('dur ' + time.strftime('%M:%S', time.gmtime(int(dur))))
+    std = dict(standard_attribution(job))
+    comment_bits = list(bits)
+    if std.get('comment_links'):
+        comment_bits.append(std.pop('comment_links'))
+    meta = [
+        ('title', track_title(job)),
+        ('artist', f'{a} × {b}' if a and b else 'ai-radio'),
+        ('album', 'ai-radio fusion desk'),
+        ('album_artist', 'ai-radio'),
+        ('date', time.strftime('%Y-%m-%d', time.localtime(job.get('created') or time.time()))),
+        ('genre', std.pop('genre', '')),
+        ('composer', std.pop('composer', '')),
+        ('WOAR', std.pop('WOAR', '')),
+        ('comment', ' · '.join(comment_bits)),
+        ('job_id', jid),
+        ('seed', job.get('seed')),
+        ('steps', job.get('steps') or 15),
+        ('duration_sec', dur),
+        ('lead', job.get('lead')),
+        ('artist_a', a), ('artist_b', b),
+        ('caption', job.get('caption')),
+        ('auto_title', job.get('title')),
+    ]
+    meta += attribution_tag_pairs(job)
+    if (job.get('lyrics') or '').strip():
+        meta.append(('lyrics', job['lyrics']))
+    args = ['-map_metadata', '-1']
+    for k, v in meta:
+        if v is None or v == '':
+            continue
+        args += ['-metadata', f'{k}={v}']
+    return args
+
+
+def download_filename(job, ext):
+    t = track_title(job)
+    safe = re.sub(r'[^A-Za-z0-9 ._-]+', '', t).strip().replace(' ', '-')[:60]
+    return f"{safe or job.get('id', 'track')}.{ext}"
+
+
+def archive_copy(src, dst_dir):
+    if not ARCHIVE or not os.path.isfile(src):
+        return None
+    dst = os.path.join(dst_dir, os.path.basename(src))
+    try:
+        if (not os.path.isfile(dst)) or os.path.getsize(dst) != os.path.getsize(src):
+            tmp = dst + '.tmp'
+            shutil.copy2(src, tmp)
+            os.replace(tmp, dst)
+        return dst
+    except OSError as e:
+        print(f'archive copy failed {src}: {e}', flush=True)
+        return None
+
+
+def archive_meta(job):
+    if not ARCHIVE:
+        return
+    jid = job.get('id')
+    if not jid:
+        return
+    rec = dict(job)
+    rec['title_final'] = track_title(job)
+    rec['archived_at'] = time.time()
+    try:
+        path = os.path.join(ARCHIVE, 'meta', jid + '.json')
+        tmp = path + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(rec, f, indent=1)
+        os.replace(tmp, path)
+    except OSError as e:
+        print(f'archive meta failed {jid}: {e}', flush=True)
+
+
+def archive_snapshot():
+    if not ARCHIVE:
+        return
+    try:
+        with JOBS_LOCK:
+            snap = json.dumps(JOBS, indent=1)
+        path = os.path.join(ARCHIVE, 'jobs.json')
+        tmp = path + '.tmp'
+        with open(tmp, 'w') as f:
+            f.write(snap)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def archive_job(jid, snapshot=True):
+    """Copy a job's wav / mp3 / cover into the library and write its meta file."""
+    if not ARCHIVE:
+        return
+    job = JOBS.get(jid)
+    if not job:
+        return
+    if job.get('kind') == 'music':
+        archive_copy(os.path.join(DATA, 'audio', jid + '.wav'), os.path.join(ARCHIVE, 'audio'))
+        archive_copy(os.path.join(DATA, 'audio', jid + '.mp3'), os.path.join(ARCHIVE, 'mp3'))
+    archive_copy(os.path.join(DATA, 'covers', jid + '.png'), os.path.join(ARCHIVE, 'covers'))
+    archive_meta(job)
+    if snapshot:
+        archive_snapshot()
+
+
+def finalize_track(jid):
+    """After a music render: name the track from its lyrics, encode the tagged MP3,
+    then copy wav / mp3 / cover / meta into the library."""
+    job = JOBS.get(jid)
+    if not job:
+        return
+    try:
+        if not job.get('title'):
+            t = generate_title(job)
+            if t:
+                job_update(jid, title=t)
+        try:
+            ensure_mp3(jid)
+        except Exception as e:
+            print(f'finalize mp3 {jid}: {e}', flush=True)
+        archive_job(jid)
+    except Exception:
+        traceback.print_exc()
+
+
+def archive_backfill():
+    """Startup catch-up: every done music job gets a title, a tagged MP3 and a library
+    copy; the library also keeps cover-job PNGs. Idempotent — safe on every boot."""
+    time.sleep(1.5)
+    for jid, j in list(JOBS.items()):
+        try:
+            if j.get('kind') == 'music' and j.get('status') == 'done' and j.get('url'):
+                if os.path.isfile(os.path.join(DATA, 'audio', jid + '.wav')):
+                    retitled = False
+                    if not j.get('title'):
+                        t = generate_title(j)
+                        if t:
+                            job_update(jid, title=t)
+                            retitled = True
+                    # re-encode only when the LOCAL mp3 is missing (or its
+                    # tags predate the title just generated) — never on the
+                    # archive's state, which re-encoded the whole library on
+                    # every boot when ARCHIVE was disabled
+                    have_local = os.path.isfile(os.path.join(DATA, 'audio', jid + '.mp3'))
+                    try:
+                        ensure_mp3(jid, force=retitled or not have_local)
+                    except Exception as e:
+                        print(f'backfill mp3 {jid}: {e}', flush=True)
+                    archive_job(jid, snapshot=False)
+            elif j.get('kind') == 'cover' and j.get('status') == 'done':
+                archive_job(jid, snapshot=False)
+        except Exception:
+            traceback.print_exc()
+    archive_snapshot()
+    print('library archive backfill done', flush=True)
+
+
+def http_json(method, url, body=None, headers=None, timeout=60, conn_hook=None):
+    u = urllib.parse.urlsplit(url)
+    conn = http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=timeout) \
+        if u.scheme == 'https' else http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
+    hdrs = {'Content-Type': 'application/json', **(headers or {})}
+    try:
+        conn.request(method, u.path + (('?' + u.query) if u.query else ''),
+                     body=json.dumps(body).encode() if body is not None else None, headers=hdrs)
+        if conn_hook:
+            conn_hook(conn)  # lets the caller abort a hung request (socket shutdown)
+        r = conn.getresponse()
+        data = r.read()
+        return r.status, data
+    finally:
+        conn.close()
+
+
+def host_reachable(url, timeout=4):
+    """Quick TCP check — used to fail fast when a backend host is offline."""
+    u = urllib.parse.urlsplit(url)
+    try:
+        with socket.create_connection((u.hostname, u.port or 80), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+MP3_LOCKS, MP3_GATE = {}, threading.Lock()
+
+
+# ------------------------------------------------ ID3 standard-frame fixup ---
+# ffmpeg's id3v2 muxer writes `comment`, `lyrics` and unknown keys (WOAR) as TXXX
+# custom frames, which GStreamer (GNOME Files' properties) and most players do
+# not surface. After ffmpeg has escaped/encoded the audio we rewrite those
+# three TXXX frames into the standard ID3v2.3 frames: COMM (shown as `comment`
+# by GStreamer), USLT (standard lyrics) and WOAR (official artist webpage).
+
+def _id3_syncsafe(n):
+    return bytes([(n >> 21) & 0x7f, (n >> 14) & 0x7f, (n >> 7) & 0x7f, n & 0x7f])
+
+
+def _id3_read_ss(b):
+    return (b[0] << 21) | (b[1] << 14) | (b[2] << 7) | b[3]
+
+
+def _id3_decode(s, enc):
+    if enc == 0:
+        return s.decode('latin1')
+    if enc == 3:
+        return s.decode('utf-8', 'replace')
+    if enc == 1:
+        if s[:2] in (b'\xff\xfe', b'\xfe\xff'):
+            return s.decode('utf-16', 'replace')
+        return s.decode('utf-16-le', 'replace')
+    return None
+
+
+def _id3_split_txxx(payload):
+    """TXXX payload -> (description, value) or None."""
+    if not payload:
+        return None
+    enc = payload[0]
+    rest = payload[1:]
+    if enc in (0, 3):
+        i = rest.find(b'\x00')
+        if i < 0:
+            return None
+        return _id3_decode(rest[:i], enc), _id3_decode(rest[i + 1:], enc)
+    if enc == 1:
+        start = 2 if rest[:2] in (b'\xff\xfe', b'\xfe\xff') else 0
+        i = start
+        while i + 1 < len(rest):
+            if rest[i] == 0 and rest[i + 1] == 0 and (i - start) % 2 == 0:
+                break
+            i += 2
+        else:
+            return None
+        return _id3_decode(rest[:i], 1), _id3_decode(rest[i + 2:], 1)
+    return None
+
+
+def _id3_enc(s):
+    """(encoding byte, bytes incl. BOM for utf-16) for a text string."""
+    try:
+        return 0, s.encode('latin1')
+    except UnicodeEncodeError:
+        return 1, b'\xff\xfe' + s.encode('utf-16-le')
+
+
+def _id3_make_comm(text):
+    enc, val = _id3_enc(text)
+    sep = b'\x00' if enc == 0 else b'\x00\x00'
+    return bytes([enc]) + b'eng' + sep + val
+
+
+def _id3_make_uslt(text):
+    enc, val = _id3_enc(text)
+    sep = b'\x00' if enc == 0 else b'\x00\x00'
+    return bytes([enc]) + b'eng' + sep + val
+
+
+def _id3_make_woar(url):
+    return url.encode('latin1') + b'\x00'
+
+
+def standardize_id3_frames(path):
+    """Rewrite TXXX comment/lyrics/WOAR into COMM/USLT/WOAR in place. Returns True if changed."""
+    try:
+        with open(path, 'rb') as f:
+            data = f.read()
+    except OSError:
+        return False
+    if data[:3] != b'ID3' or len(data) < 10 or data[3] not in (3, 4):
+        return False
+    vers = data[3]
+    size = _id3_read_ss(data[6:10])
+    tag_end = 10 + size
+    i, frames, changed = 10, [], False
+    while i < tag_end and i + 10 <= len(data):
+        fid = data[i:i + 4]
+        if fid[:1] == b'\x00':
+            break
+        fs = _id3_read_ss(data[i + 4:i + 8]) if vers == 4 else int.from_bytes(data[i + 4:i + 8], 'big')
+        flags = data[i + 8:i + 10]
+        payload = data[i + 10:i + 10 + fs]
+        i += 10 + fs
+        if fid == b'TXXX':
+            sp = _id3_split_txxx(payload)
+            if sp:
+                desc, val = sp
+                low = (desc or '').strip().lower()
+                if low == 'comment' and val:
+                    frames.append((b'COMM', flags, _id3_make_comm(val)))
+                    changed = True
+                    continue
+                if low in ('lyrics', 'uslt') and val:
+                    frames.append((b'USLT', flags, _id3_make_uslt(val)))
+                    changed = True
+                    continue
+                if low == 'woar' and val and val.isascii():
+                    frames.append((b'WOAR', flags, _id3_make_woar(val)))
+                    changed = True
+                    continue
+        frames.append((fid, flags, payload))
+    if not changed:
+        return False
+    if vers == 4:
+        blob = b''.join(fid + _id3_syncsafe(len(p)) + fl + p for fid, fl, p in frames)
+    else:
+        blob = b''.join(fid + len(p).to_bytes(4, 'big') + fl + p for fid, fl, p in frames)
+    out = b'ID3' + bytes([vers, 0, 0]) + _id3_syncsafe(len(blob)) + blob + data[tag_end:]
+    tmp = path + '.id3fix'
+    with open(tmp, 'wb') as f:
+        f.write(out)
+    os.replace(tmp, path)
+    return True
+
+
+def ensure_mp3(jid, force=False):
+    """Lazily encode a job's WAV to MP3 (VBR q2, ~190 kbps) with ID3 tags — title, artists,
+    lyrics (USLT), caption and render settings (TXXX) — and the cover art embedded as APIC
+    when it exists. Cached next to the WAV and copied to ARCHIVE/mp3."""
+    wav = os.path.join(DATA, 'audio', jid + '.wav')
+    mp3 = os.path.join(DATA, 'audio', jid + '.mp3')
+    if not os.path.isfile(wav):
+        raise FileNotFoundError('wav missing')
+    if os.path.isfile(mp3) and not force:
+        return mp3
+    with MP3_GATE:
+        lock = MP3_LOCKS.setdefault(jid, threading.Lock())
+    with lock:
+        if os.path.isfile(mp3) and not force:  # another request encoded it while we waited
+            return mp3
+        job = JOBS.get(jid) or {}
+        cover = os.path.join(DATA, 'covers', jid + '.png')
+        tmp = f'{mp3}.{os.getpid()}-{secrets.token_hex(4)}.tmp'
+        try:
+            cmd = ['ffmpeg', '-y', '-loglevel', 'error', '-i', wav]
+            if os.path.isfile(cover):
+                cmd += ['-i', cover]
+            cmd += ['-map', '0:a']
+            if os.path.isfile(cover):
+                cmd += ['-map', '1:v', '-c:v', 'copy', '-disposition:v:0', 'attached_pic']
+            cmd += ['-codec:a', 'libmp3lame', '-qscale:a', '2', '-id3v2_version', '3']
+            cmd += mp3_tag_args(job)
+            cmd += ['-f', 'mp3', tmp]
+            r = subprocess.run(cmd, capture_output=True, timeout=600)
+            if r.returncode != 0 or not os.path.isfile(tmp):
+                raise RuntimeError(f'ffmpeg rc={r.returncode}: {r.stderr.decode()[:300]}')
+            standardize_id3_frames(tmp)
+            os.replace(tmp, mp3)
+        finally:
+            if os.path.isfile(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+        if ARCHIVE:
+            archive_copy(mp3, os.path.join(ARCHIVE, 'mp3'))
+        return mp3
+
+
+# ------------------------------------------------------------- radio player ---
+
+# Published player state: DATA/radio_playlist.json is an ordered list of job
+# ids. All read-modify-writes happen under RADIO_LOCK; the export itself runs
+# in a single-flight daemon thread (export_radio is imported lazily — the
+# server imports it, never the reverse).
+RADIO_PL_FILE = os.path.join(DATA, 'radio_playlist.json')
+RADIO_LOCK = threading.Lock()
+RADIO_EXPORT_LOCK = threading.Lock()
+RADIO_EXPORT = {'running': False, 'pending': set()}
+_EXPORT_RADIO = None
+
+
+def _import_export_radio():
+    global _EXPORT_RADIO
+    if _EXPORT_RADIO is None:
+        import export_radio
+        _EXPORT_RADIO = export_radio
+    return _EXPORT_RADIO
+
+
+def radio_playlist_load():
+    """The ordered published job ids ([] when the file is missing/invalid)."""
+    try:
+        with open(RADIO_PL_FILE) as f:
+            v = json.load(f)
+        if isinstance(v, list):
+            return [str(x) for x in v]
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+def radio_playlist_save(ids):
+    """Prune ids whose job no longer exists, then write the list atomically."""
+    with JOBS_LOCK:
+        known = set(JOBS)
+    kept, dropped = [], []
+    for jid in ids:
+        (kept if jid in known else dropped).append(jid)
+    if dropped:
+        print(f'radio playlist: pruning missing jobs: {", ".join(dropped)}', flush=True)
+    tmp = RADIO_PL_FILE + '.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(kept, f)
+    os.replace(tmp, RADIO_PL_FILE)
+    return kept
+
+
+def radio_schedule_export(ids=()):
+    """Run the export in a single-flight daemon thread — ensure_mp3 shells out
+    to ffmpeg and must not block the POST handler. A change that lands while
+    an export is running marks it pending: the run re-reads the store and
+    exports again before finishing."""
+    with RADIO_EXPORT_LOCK:
+        RADIO_EXPORT['pending'].update(ids)
+        if RADIO_EXPORT['running']:
+            return
+        RADIO_EXPORT['running'] = True
+
+    def run():
+        done = False
+        try:
+            while True:
+                # The exit decision and the pending clear happen in the SAME
+                # critical section: a publish that lands after we release the
+                # lock sees running=False and starts its own thread, and one
+                # that landed before is still in the snapshot — callers persist
+                # the store change before scheduling, so the read below
+                # reflects everything pending. No publish can sit in
+                # pending while the slot looks free and unstarted.
+                with RADIO_EXPORT_LOCK:
+                    if not RADIO_EXPORT['pending']:
+                        RADIO_EXPORT['running'] = False
+                        done = True
+                        return
+                    RADIO_EXPORT['pending'] = set()
+                with RADIO_LOCK:
+                    ids = radio_playlist_load()
+                er = _import_export_radio()
+                for jid in ids:
+                    if not os.path.isfile(os.path.join(DATA, 'audio', jid + '.mp3')):
+                        try:
+                            ensure_mp3(jid)
+                        except Exception as e:
+                            print(f'radio export: ensure_mp3 {jid} failed: {e}', flush=True)
+                try:
+                    er.export(ids, DATA, REPO, RADIO_DIR)
+                    print(f'radio export: {len(ids)} tracks published to {RADIO_DIR}', flush=True)
+                except Exception:
+                    traceback.print_exc()
+        finally:
+            # Exception path only: release the slot. Pending is kept (NOT
+            # cleared here — clearing would drop a publish that arrived while
+            # we were dying, since running was still True when it arrived);
+            # the next publish starts a fresh run that re-exports the current
+            # store, which already includes it.
+            if not done:
+                with RADIO_EXPORT_LOCK:
+                    RADIO_EXPORT['running'] = False
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+# --------------------------------------------------------------- workers -----
+
+def music_worker():
+    while True:
+        jid = MUSIC_Q.pop(0) if MUSIC_Q else None
+        if jid is None:
+            time.sleep(1.5)
+            continue
+        job = JOBS.get(jid)
+        if not job:
+            continue
+        job_update(jid, status='rendering', started=time.time())
+        # the mashup's cover is made at mashup time, in parallel on the image box
+        threading.Thread(target=mashup_cover_thread, args=(jid,), daemon=True).start()
+        t0 = time.time()
+        offline = {'hit': False}
+        conn_box = {}
+        stop_wd = threading.Event()
+
+        def watchdog():
+            # the backend request blocks in http_json for up to an hour; if the
+            # backend host vanishes mid-render (no route / ARP incomplete) abort it
+            fails = 0
+            while not stop_wd.wait(20):
+                if host_reachable(MUSIC_API, 4):
+                    fails = 0
+                    continue
+                fails += 1
+                if fails >= 2:
+                    offline['hit'] = True
+                    c = conn_box.get('conn')
+                    try:
+                        c.sock.shutdown(socket.SHUT_RDWR)
+                    except Exception:
+                        pass
+                    return
+
+        try:
+            if not MUSIC_API:
+                raise RuntimeError('music backend not configured (set MUSIC_API)')
+            if not host_reachable(MUSIC_API, 4):
+                raise RuntimeError(f'music backend {MUSIC_API} unreachable — nothing was rendered')
+            options = {'duration_sec': job['duration_sec'], 'seed': job['seed'],
+                       'num_inference_steps': int(job.get('steps') or 15)}
+            if job.get('lyrics'):
+                options['lyrics'] = job['lyrics']
+            body = {'model': 'ace-music-flash',
+                    'request': {'text': job['caption'], 'options': options}}
+            threading.Thread(target=watchdog, daemon=True).start()
+            status, data = http_json('POST', MUSIC_API + '/v1/tasks/run', body, timeout=3600,
+                                     conn_hook=lambda c: conn_box.__setitem__('conn', c))
+            if status != 200:
+                raise RuntimeError(f'HTTP {status}: {data[:300].decode("utf-8", "replace")}')
+            resp = json.loads(data)
+            audio_b64 = resp.get('audio')
+            if not audio_b64:
+                raise RuntimeError(f'no audio field in response: {list(resp)[:5]}')
+            wav = base64.b64decode(audio_b64)
+            path = os.path.join(DATA, 'audio', jid + '.wav')
+            with open(path, 'wb') as f:
+                f.write(wav)
+            job_update(jid, status='done', finished=time.time(), wall_s=round(time.time() - t0, 1),
+                       bytes=len(wav), url=f'/api/audio/{jid}.wav')
+            threading.Thread(target=finalize_track, args=(jid,), daemon=True).start()
+        except Exception as e:
+            stop_wd.set()
+            msg = f'{type(e).__name__}: {e}'
+            if offline['hit']:
+                msg = f'music backend {MUSIC_API} went offline during the render ({type(e).__name__}) — render lost, retry when the backend is back'
+            job_update(jid, status='failed', finished=time.time(), error=msg[:500])
+        finally:
+            stop_wd.set()
+
+
+def comfy_upload(path):
+    """Multipart upload to ComfyUI /upload/image; returns the stored name."""
+    boundary = '----radiodesk' + secrets.token_hex(8)
+    filename = os.path.basename(path)
+    with open(path, 'rb') as f:
+        img = f.read()
+    parts = []
+    parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="image"; filename="{filename}"\r\n'
+                 f'Content-Type: image/jpeg\r\n\r\n'.encode())
+    parts.append(img)
+    parts.append(f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="type"\r\n\r\ninput'
+                 f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="overwrite"\r\n\r\ntrue'
+                 f'\r\n--{boundary}--\r\n'.encode())
+    body = b''.join(parts)
+    u = urllib.parse.urlsplit(IMAGE_API)
+    conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=120)
+    conn.request('POST', '/upload/image', body,
+                 {'Content-Type': f'multipart/form-data; boundary={boundary}'})
+    r = conn.getresponse()
+    data = r.read()
+    conn.close()
+    if r.status != 200:
+        raise RuntimeError(f'upload failed HTTP {r.status}: {data[:200]!r}')
+    return json.loads(data)['name']
+
+
+def comfy_graph(a_img, b_img, prompt, seed, steps):
+    # The prompt addresses the references as <ref_image_0>/<ref_image_1> (FLUX.3
+    # Klein multi-reference convention); negative conditioning is zeroed as in
+    # the shipped templates.
+    return {
+        '1': {'class_type': 'UNETLoader', 'inputs': {
+            'unet_name': 'flux3-image-klein-int8-convrot.safetensors', 'weight_dtype': 'default'}},
+        '2': {'class_type': 'CLIPLoader', 'inputs': {
+            'clip_name': 'qwen3vl_4b_int8_convrot.safetensors', 'type': 'flux3'}},
+        '3': {'class_type': 'VAELoader', 'inputs': {'vae_name': 'flux2-vae.safetensors'}},
+        '4': {'class_type': 'LoadImage', 'inputs': {'image': a_img}},
+        '5': {'class_type': 'LoadImage', 'inputs': {'image': b_img}},
+        '6': {'class_type': 'CLIPTextEncode', 'inputs': {'text': prompt, 'clip': ['2', 0]}},
+        '12': {'class_type': 'ConditioningZeroOut', 'inputs': {'conditioning': ['6', 0]}},
+        '7': {'class_type': 'ReferenceMultiLatent', 'inputs': {
+            'positive': ['6', 0], 'negative': ['12', 0], 'vae': ['3', 0],
+            'resolution': 'resize', 'resolution.megapixels': 1.0,
+            'images': {'image0': ['4', 0], 'image1': ['5', 0]}}},
+        '8': {'class_type': 'EmptyFlux2LatentImage', 'inputs': {
+            'width': 1024, 'height': 1024, 'batch_size': 1}},
+        '9': {'class_type': 'KSampler', 'inputs': {
+            'model': ['1', 0], 'positive': ['7', 0], 'negative': ['7', 1], 'latent_image': ['8', 0],
+            'seed': seed, 'steps': steps, 'cfg': 1.0,
+            'sampler_name': 'euler', 'scheduler': 'simple', 'denoise': 1.0}},
+        '10': {'class_type': 'VAEDecode', 'inputs': {'samples': ['9', 0], 'vae': ['3', 0]}},
+        '11': {'class_type': 'SaveImage', 'inputs': {
+            'filename_prefix': 'ai-radio-cover', 'images': ['10', 0]}},
+    }
+
+
+def comfy_generate_cover(a_slug, b_slug, prompt, seed, steps):
+    """FLUX.3 Klein two-reference graph on the image backend; returns (png_bytes, prompt_id)."""
+    if not IMAGE_API:
+        raise RuntimeError('image backend not configured (set IMAGE_API)')
+    art = CATALOG['art']
+    if a_slug not in art or b_slug not in art:
+        raise RuntimeError('one or both artists have no cover art on disk')
+    a_img = comfy_upload(os.path.join(REPO, 'art', art[a_slug]))
+    b_img = comfy_upload(os.path.join(REPO, 'art', art[b_slug]))
+    graph = comfy_graph(a_img, b_img, prompt, seed, steps)
+    status, data = http_json('POST', IMAGE_API + '/prompt', {'prompt': graph}, timeout=60)
+    if status != 200:
+        raise RuntimeError(f'queue failed HTTP {status}: {data[:400].decode("utf-8", "replace")}')
+    pid = json.loads(data)['prompt_id']
+    deadline = time.time() + 900
+    outputs = None
+    while time.time() < deadline:
+        status, data = http_json('GET', f'{IMAGE_API}/history/{pid}', timeout=30)
+        if status == 200:
+            h = json.loads(data)
+            if pid in h:
+                st = h[pid].get('status', {}).get('status_completed')
+                if st is None and h[pid].get('status', {}).get('status_str') == 'success':
+                    outputs = h[pid].get('outputs', {})
+                    break
+                if h[pid].get('status', {}).get('status_str') == 'error':
+                    raise RuntimeError(f'ComfyUI execution error: {json.dumps(h[pid].get("status", {}))[:300]}')
+        time.sleep(3)
+    if outputs is None:
+        raise RuntimeError('ComfyUI history timeout (900s)')
+    png_name = None
+    for node_out in outputs.values():
+        if 'images' in node_out and node_out['images']:
+            png_name = node_out['images'][0]['filename']
+            break
+    if not png_name:
+        raise RuntimeError('no image in ComfyUI outputs')
+    status, data = http_json('GET', f'{IMAGE_API}/view?filename={urllib.parse.quote(png_name)}&type=output', timeout=60)
+    if status != 200:
+        raise RuntimeError(f'view failed HTTP {status}')
+    return data, pid
+
+
+COVER_PROMPT = ('Create a single square album cover artwork that fuses <ref_image_0> and <ref_image_1> '
+                'into one coherent scene, oil painting texture, no text, no lettering, no watermark')
+
+COVER_SYSTEM = ("You are an art director writing one text prompt for an image model that will fuse two album "
+  "cover artworks into a new album cover. You are shown the two reference artworks: the first is <ref_image_0>, "
+  "the second is <ref_image_1>, together with the artists' musical style data. Study what is actually visible in "
+  "each reference image. Build the prompt on those visible subjects, settings, palette, texture and mood. Do not "
+  "invent unrelated literal scenes, and never put a musician or a musical instrument in the picture unless one is "
+  "actually visible in a reference. Write a single generation request that starts with 'Create' and describes the "
+  "finished artwork in detail: composition, central subject, lighting, palette, medium and texture, mood. Say "
+  "explicitly what to take from each reference by ordinal, by its real appearance, and what is newly generated. "
+  "No text, no lettering, no logos, no watermark, no artist names. English, one paragraph, 60-110 words, output "
+  "only the prompt, no commentary.")
+
+
+def cover_prompt_llm(a_name, b_name):
+    """Ask the LLM backend (LLM_API, multimodal) for a FLUX.3 Klein
+    multi-reference cover prompt, showing it the two artist artworks alongside
+    their style traits."""
+    if not LLM_API:
+        raise RuntimeError('LLM backend not configured (set LLM_API)')
+    by = {x['artist']: x for x in CATALOG['artists']}
+    a, b = by.get(a_name), by.get(b_name)
+    if not a or not b:
+        raise ValueError('unknown artist')
+    art = CATALOG['art']
+    pa, pb = art.get(a['slug']), art.get(b['slug'])
+    if not pa or not pb:
+        raise RuntimeError('missing artist art')
+
+    def data_uri(path):
+        with open(path, 'rb') as f:
+            return 'data:image/jpeg;base64,' + base64.b64encode(f.read()).decode()
+
+    def brief(rec):
+        return json.dumps({k: rec.get(k) for k in ('style', 'family', 'color', 'mix')})
+
+    content = [
+        {'type': 'text', 'text': f'FIRST reference <ref_image_0> — musical style: {brief(a)}'},
+        {'type': 'image_url', 'image_url': {'url': data_uri(os.path.join(REPO, 'art', pa))}},
+        {'type': 'text', 'text': f'SECOND reference <ref_image_1> — musical style: {brief(b)}'},
+        {'type': 'image_url', 'image_url': {'url': data_uri(os.path.join(REPO, 'art', pb))}},
+        {'type': 'text', 'text': 'Write the prompt now.'},
+    ]
+    body = {
+        'model': LLM_MODEL, 'max_tokens': 400, 'temperature': 0.9,
+        'chat_template_kwargs': {'enable_thinking': False},
+        'messages': [{'role': 'system', 'content': COVER_SYSTEM},
+                     {'role': 'user', 'content': content}],
+    }
+    status, data = http_json('POST', LLM_API + '/v1/chat/completions', body, timeout=180)
+    if status != 200:
+        raise RuntimeError(f'llm HTTP {status}')
+    text = (json.loads(data)['choices'][0]['message'].get('content') or '').strip()
+    if not text:
+        raise RuntimeError('llm returned empty content')
+    return text
+
+
+def mashup_cover_thread(jid):
+    """Generate the mashup's cover art at mashup time (runs beside the music
+    render on the image backend, ~30-60 s vs the render's ~7 min). The result
+    is attached to the music job as cover_status/cover_url."""
+    job = JOBS.get(jid) or {}
+    a, b = job.get('a') or '', job.get('b') or ''
+    if not a or not b:
+        return
+    job_update(jid, cover_status='rendering', cover_started=time.time(), cover_error=None)
+    t0 = time.time()
+    try:
+        prompt = job.get('cover_prompt')
+        if not prompt:
+            try:
+                prompt = cover_prompt_llm(a, b)
+            except Exception:
+                prompt = COVER_PROMPT
+        png, _pid = comfy_generate_cover(slug(a), slug(b), prompt,
+                                         int(job.get('seed', 42)), int(job.get('cover_steps', 16)))
+        path = os.path.join(DATA, 'covers', jid + '.png')
+        with open(path, 'wb') as f:
+            f.write(png)
+        job_update(jid, cover_status='done', cover_url=f'/api/covers/{jid}.png?v={int(time.time())}',
+                   cover_wall_s=round(time.time() - t0, 1), cover_bytes=len(png), cover_prompt_used=prompt)
+        archive_job(jid)
+    except Exception as e:
+        job_update(jid, cover_status='failed', cover_error=f'{type(e).__name__}: {e}'[:300])
+
+
+def image_worker():
+    while True:
+        jid = IMAGE_Q.pop(0) if IMAGE_Q else None
+        if jid is None:
+            time.sleep(1.5)
+            continue
+        job = JOBS.get(jid)
+        if not job:
+            continue
+        job_update(jid, status='rendering', started=time.time())
+        t0 = time.time()
+        try:
+            png, pid = comfy_generate_cover(job['a_slug'], job['b_slug'], job['prompt'],
+                                            job['seed'], job['steps'])
+            path = os.path.join(DATA, 'covers', jid + '.png')
+            with open(path, 'wb') as f:
+                f.write(png)
+            job_update(jid, status='done', finished=time.time(), wall_s=round(time.time() - t0, 1),
+                       bytes=len(png), url=f'/api/covers/{jid}.png', comfy_prompt_id=pid)
+            archive_job(jid)
+        except Exception as e:
+            job_update(jid, status='failed', finished=time.time(),
+                       error=f'{type(e).__name__}: {e}'[:500])
+
+
+# ---------------------------------------------------------------- routes -----
+
+class BodyRejected(Exception):
+    """_body() already sent the error response (400/413) — abort the request
+    cleanly instead of the caller dereferencing a None body."""
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = 'ai-radio/1.0'
+
+    def log_message(self, fmt, *args):
+        pass
+
+    # -- helpers
+    MAX_BODY_BYTES = 1024 * 1024  # 1 MiB — /api/login is pre-auth, so the
+                                   # body cap must not depend on the session
+
+    def _send(self, code, body, ctype='application/json', extra=None):
+        if isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(body)))
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != 'HEAD':
+            self.wfile.write(body)
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj))
+
+    def _authed(self):
+        if not PASSWORD:
+            return True
+        cookie = self.headers.get('Cookie', '')
+        for part in cookie.split(';'):
+            if part.strip().startswith(SESSION_COOKIE + '='):
+                return part.strip().split('=', 1)[1] in SESSIONS
+        return False
+
+    def _body(self):
+        raw = self.headers.get('Content-Length')
+        try:
+            n = int(raw) if raw is not None else 0
+        except (TypeError, ValueError):
+            self.close_connection = True  # unreadable length — body can't be skipped
+            self._json({'error': 'bad Content-Length'}, 400)
+            raise BodyRejected()
+        if n < 0:
+            self.close_connection = True
+            self._json({'error': 'bad Content-Length'}, 400)
+            raise BodyRejected()
+        if n > self.MAX_BODY_BYTES:
+            # reject before reading: an unbounded rfile.read() on a public,
+            # pre-auth route is a memory-exhaustion vector
+            self.close_connection = True  # the body is still in flight
+            self._json({'error': 'body too large (max 1 MiB)'}, 413)
+            raise BodyRejected()
+        if not n:
+            return {}
+        try:
+            return json.loads(self.rfile.read(n).decode())
+        except (ValueError, UnicodeDecodeError):
+            self._json({'error': 'body must be JSON'}, 400)
+            raise BodyRejected()
+
+    def _file(self, path, ctype, download_name=None, cache=None):
+        if not os.path.isfile(path):
+            return self._json({'error': 'not found'}, 404)
+        size = os.path.getsize(path)
+        start, end = 0, size - 1
+        code = 200
+        unsat = False
+        range_hdr = self.headers.get('Range')
+        if range_hdr and range_hdr.startswith('bytes='):
+            # one range unit: "start-end" or "start-" or "-suffix". Anything
+            # else is malformed — ignore the header and serve the full file.
+            spec = range_hdr[6:].split('-', 1)
+            first = spec[0].strip()
+            last = spec[1].strip() if len(spec) > 1 else ''
+            try:
+                if first == '':
+                    if not last.isdigit():  # "bytes=-" or "bytes=-abc"
+                        raise ValueError('bad suffix range')
+                    suffix = int(last)
+                    if suffix == 0:  # "bytes=-0": unsatisfiable
+                        unsat = True
+                    else:
+                        start = max(0, size - suffix)
+                        end = size - 1
+                        code = 206
+                else:
+                    if not first.isdigit():  # negative or garbage
+                        raise ValueError('bad start')
+                    start = int(first)
+                    if start >= size:  # beyond EOF: unsatisfiable
+                        unsat = True
+                    else:
+                        end = size - 1
+                        if last:
+                            if not last.isdigit():
+                                raise ValueError('bad end')
+                            end = min(int(last), size - 1)
+                        code = 206
+            except ValueError:
+                code, unsat = 200, False
+        if code == 206 and start > end:  # e.g. "bytes=5-2"
+            unsat = True
+        if unsat:
+            self.send_response(416)
+            self.send_header('Content-Range', f'bytes */{size}')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        with open(path, 'rb') as f:
+            f.seek(start)
+            data = f.read(end - start + 1)
+        self.send_response(code)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Accept-Ranges', 'bytes')
+        if code == 206:  # Content-Range marks a PARTIAL response only
+            self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
+        self.send_header('Content-Length', str(len(data)))
+        if download_name:
+            self.send_header('Content-Disposition', f'attachment; filename="{download_name}"')
+        if cache:
+            self.send_header('Cache-Control', cache)
+        self.end_headers()
+        if self.command != 'HEAD':
+            self.wfile.write(data)
+
+    # -- GET
+    def do_GET(self):
+        u = urllib.parse.urlsplit(self.path)
+        p = u.path
+        if p == '/api/me':
+            return self._json({'authed': self._authed(), 'password_set': bool(PASSWORD)})
+        if p == '/favicon.ico':
+            return self._send(204, b'', 'image/x-icon')
+        # The login surface must be reachable unauthenticated, or first-time
+        # visitors get a 401 JSON instead of the login page (fixed 2026-12-19).
+        if p in ('/', '/index.html', '/app.js', '/style.css'):
+            name = 'index.html' if p == '/' else p[1:]
+            full = os.path.join(HERE, 'static', name)
+            if os.path.isfile(full):
+                ctype = {'index.html': 'text/html; charset=utf-8',
+                         'app.js': 'application/javascript',
+                         'style.css': 'text/css'}[name]
+                return self._file(full, ctype, cache='no-cache')
+        # The app copy of the player: public by default (RADIO_PUBLIC), auth
+        # gate applies when RADIO_PUBLIC is falsy. Served from RADIO_DIR only.
+        if p == '/radio' or p.startswith('/radio/'):
+            if not RADIO_PUBLIC and not self._authed():
+                return self._json({'error': 'auth required'}, 401)
+            if p == '/radio':
+                self.send_response(302)
+                self.send_header('Location', '/radio/')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
+            return self._serve_radio(p)
+        if not self._authed():
+            return self._json({'error': 'auth required'}, 401)
+        if p == '/api/setup':
+            st = provision.status(DATA) or provision.blank_status()
+            # fresh coverage counts straight from disk — the UI decides from
+            # these whether to show the setup card, even before any run
+            st['coverage'] = provision.coverage(REPO)
+            # art_attempted: artists whose art step ran to a terminal state
+            # (ok OR 'missing' = attempted, nothing found). It comes from the
+            # run record, not the disk: a band with no CAA/iTunes cover keeps
+            # coverage.art < total forever, so card completion is decided on
+            # "every artist attempted", not "every file present".
+            st['art_attempted'] = (st.get('per_step') or {}).get('art', {}).get('done', 0)
+            return self._json(st)
+        if p == '/api/radio/playlist':
+            with RADIO_LOCK:
+                ids = radio_playlist_load()
+            with JOBS_LOCK:
+                known = set(JOBS)
+            return self._json({'ids': ids,
+                               'missing': [i for i in ids if i not in known],
+                               'exporting': bool(RADIO_EXPORT['running'])})
+        if p == '/api/library':
+            # The finished-music set: the Library tab's and the add-picker's
+            # source of truth (not /api/jobs, whose 200-newest window drops old
+            # published ids). Read-only, no private fields (lyrics/caption/
+            # prompt/cover_prompt never leave the server for this view).
+            with JOBS_LOCK:
+                done = [j for j in JOBS.values()
+                        if j.get('kind') == 'music' and j.get('status') == 'done']
+                done.sort(key=lambda j: -(j.get('created') or 0))
+                tracks = [{k: j.get(k) for k in
+                           ('id', 'title', 'label', 'a', 'b', 'lead',
+                            'duration_sec', 'cover_url', 'created')}
+                          for j in done[:2000]]
+            return self._json({'tracks': tracks})
+        if p == '/api/catalog':
+            refresh_art()  # art lands on disk mid-provision: serve the live dir
+            artists = [{k: a.get(k) for k in ('artist', 'slug', 'style', 'entries', 'unique_titles',
+                                              'family', 'voice', 'instruments', 'groove', 'color', 'mix',
+                                              'review', 'edit', 'links', 'about', 'members', 'mbid')} | {'has_art': a['slug'] in CATALOG['art']}
+                       for a in CATALOG['artists']]
+            return self._json({'artists': artists, 'n_tracks': len(CATALOG['tracks']),
+                               'n_art': len(CATALOG['art'])})
+        if p.startswith('/api/artist/'):
+            refresh_art()
+            name = urllib.parse.unquote(p[len('/api/artist/'):])
+            rec = next((a for a in CATALOG['artists'] if a['artist'] == name), None)
+            if not rec:
+                return self._json({'error': 'unknown artist'}, 404)
+            tracks = [t for t in CATALOG['tracks'] if t['artist'] == name]
+            # every crossing for this artist — anchor OR partner — best overlap first
+            mine = [q for q in CATALOG['pairings'] if name in (q['anchor'], q['partner'])]
+            mine.sort(key=lambda q: -q.get('overlap', 0))
+            pair_top, seen_p = [], set()
+            for q in mine:
+                partner = q['partner'] if q['anchor'] == name else q['anchor']
+                if partner in seen_p:
+                    continue  # same partner listed in both anchor/partner roles
+                seen_p.add(partner)
+                pair_top.append({'partner': partner,
+                                 'mode': q['mode'], 'overlap': q['overlap'],
+                                 'shared': q.get('shared', []),
+                                 'role': 'anchor' if q['anchor'] == name else 'partner'})
+                if len(pair_top) >= 8:
+                    break
+            return self._json({'artist': rec, 'tracks': tracks, 'pairings': pair_top,
+                               'art': f"/art/{CATALOG['art'][rec['slug']]}" if rec['slug'] in CATALOG['art'] else None})
+        if p == '/api/starters':
+            # the arranged pairs are curated for the full dev catalog; in a
+            # reduced catalog (the release subset) only serve pairs whose BOTH
+            # artists are still here — a dead pair is worse than none
+            known = {a['artist'] for a in CATALOG['artists']}
+            return self._json([s for s in STARTERS if s['a'] in known and s['b'] in known])
+        if p == '/api/pairings':
+            qs = urllib.parse.parse_qs(u.query)
+            mode = qs.get('mode', ['all'])[0]
+            limit = min(int(qs.get('limit', ['40'])[0]), 200)
+            artist = qs.get('artist', [''])[0]
+            if artist:
+                # artist-centric: every pairing where the artist is anchor OR partner
+                mine = [q for q in CATALOG['pairings']
+                        if artist in (q['anchor'], q['partner']) and (mode == 'all' or q['mode'] == mode)]
+                mine.sort(key=lambda q: -q.get('overlap', 0))
+                seen, items = set(), []
+                for q in mine:
+                    partner = q['partner'] if q['anchor'] == artist else q['anchor']
+                    if partner in seen:
+                        continue  # same pairing listed in both anchor/partner roles
+                    seen.add(partner)
+                    items.append({'partner': partner,
+                                  'mode': q['mode'], 'overlap': q['overlap'], 'shared': q.get('shared', []),
+                                  'role': 'anchor' if q['anchor'] == artist else 'partner'})
+                items = items[:limit]
+            else:
+                items = [q for q in CATALOG['pairings'] if mode == 'all' or q['mode'] == mode][:limit]
+            return self._json(items)
+        if p.startswith('/api/audio/'):
+            base = os.path.basename(p)
+            jid = base[:-4]
+            wav = os.path.join(DATA, 'audio', jid + '.wav')
+            if not os.path.isfile(wav):
+                return self._json({'error': 'not found'}, 404)
+            if base.endswith('.mp3'):
+                try:
+                    mp3 = ensure_mp3(jid)
+                except Exception as e:
+                    return self._json({'error': f'mp3 encode failed: {e}'}, 500)
+                return self._file(mp3, 'audio/mpeg', download_name=download_filename(JOBS.get(jid) or {}, 'mp3'), cache='public, max-age=86400')
+            return self._file(wav, 'audio/wav', download_name=download_filename(JOBS.get(jid) or {}, 'wav'), cache='public, max-age=86400')
+        if p.startswith('/api/covers/'):
+            jid = os.path.basename(p)[:-4]
+            return self._file(os.path.join(DATA, 'covers', jid + '.png'), 'image/png',
+                              download_name=f'{jid}.png', cache='public, max-age=86400')
+        if p == '/api/jobs' or p.startswith('/api/jobs/'):
+            with JOBS_LOCK:
+                jobs = sorted(JOBS.values(), key=lambda j: -j['created'])[:200]
+            if p.startswith('/api/jobs/'):
+                jid = p[len('/api/jobs/'):]
+                j = JOBS.get(jid)
+                return self._json(j or {'error': 'not found'}, 200 if j else 404)
+            return self._json(jobs)
+        if p == '/art' or p.startswith('/art/'):
+            fn = os.path.basename(p)
+            full = os.path.join(REPO, 'art', fn)
+            if fn.endswith('.jpg') and os.path.isfile(full):
+                return self._file(full, 'image/jpeg', cache='public, max-age=604800')
+            return self._json({'error': 'not found'}, 404)
+        return self._json({'error': 'not found'}, 404)
+
+    RADIO_CT = {
+        '.html': 'text/html; charset=utf-8',
+        '.js': 'application/javascript',
+        '.css': 'text/css',
+        '.json': 'application/json',
+        '.png': 'image/png',
+        '.jpg': 'image/jpeg',
+        '.svg': 'image/svg+xml',
+        '.mp3': 'audio/mpeg',
+        '.woff2': 'font/woff2',
+        '.txt': 'text/plain; charset=utf-8',
+    }
+
+    def _serve_radio(self, p):
+        """Serve one file under RADIO_DIR (the app copy of the player).
+        Path: unquote -> normpath -> realpath prefix check against RADIO_DIR;
+        ''/'/' maps to index.html; unknown extensions are a 404. Byte ranges
+        come from _file(); html/js/css/json are no-cache, media long-cached."""
+        root = os.path.realpath(RADIO_DIR)
+        try:
+            rel = urllib.parse.unquote(p[len('/radio/'):])
+            full = os.path.realpath(os.path.normpath(os.path.join(root, rel)))
+        except (ValueError, OSError):
+            # e.g. /radio/%00 — unquote() yields a null byte and
+            # os.path.realpath raises ValueError on it; never leak a
+            # traceback from a public route
+            return self._json({'error': 'not found'}, 404)
+        if full != root and not full.startswith(root + os.sep):
+            return self._json({'error': 'not found'}, 404)
+        if full == root:  # /radio/ -> index.html
+            full = os.path.join(root, 'index.html')
+        if not os.path.isfile(full):
+            return self._json({'error': 'not found'}, 404)
+        ext = os.path.splitext(full)[1].lower()
+        ct = self.RADIO_CT.get(ext)
+        if ct is None:
+            return self._json({'error': 'not found'}, 404)
+        cache = 'public, max-age=86400' if ext in ('.mp3', '.png', '.jpg', '.woff2', '.svg') else 'no-cache'
+        return self._file(full, ct, cache=cache)
+
+    # -- POST
+    def do_POST(self):
+        p = urllib.parse.urlsplit(self.path).path
+        if p == '/api/login':
+            ip = self.client_address[0]
+            if login_throttled(ip):
+                return self._json({'error': 'too many attempts'}, 429)
+            try:
+                pw = self._body().get('password', '')
+            except BodyRejected:
+                return
+            if PASSWORD and secrets.compare_digest(pw, PASSWORD):
+                login_clear(ip)
+                tok = secrets.token_hex(16)
+                SESSIONS.add(tok)
+                sessions_save()
+                return self._send(200, '{}', extra={'Set-Cookie': f'{SESSION_COOKIE}={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800'})
+            if not PASSWORD:
+                return self._json({'ok': True})
+            login_fail(ip)
+            return self._json({'error': 'bad password'}, 401)
+        if not self._authed():
+            return self._json({'error': 'auth required'}, 401)
+        try:
+            body = self._body()
+        except BodyRejected:
+            return
+        if p == '/api/setup/start':
+            if not provision.start(DATA, REPO, LLM_API, LLM_MODEL):
+                return self._json({'error': 'already running'}, 409)
+            return self._json({'ok': True})
+        if p == '/api/setup/stop':
+            provision.stop()
+            return self._json({'ok': True})
+        if p == '/api/radio/publish':
+            jid = (body.get('id') or '').strip()
+            with RADIO_LOCK:
+                ids = radio_playlist_load()
+                if jid in ids:
+                    ids.remove(jid)
+                    kept = radio_playlist_save(ids)
+                else:
+                    job = JOBS.get(jid)
+                    if not job or job.get('kind') != 'music' or job.get('status') != 'done':
+                        return self._json({'error': 'job is not a finished music job'}, 400)
+                    ids.append(jid)
+                    kept = radio_playlist_save(ids)
+            radio_schedule_export([jid])
+            return self._json({'ok': True, 'ids': kept})
+        if p == '/api/radio/order':
+            new_ids = body.get('ids')
+            if not isinstance(new_ids, list):
+                return self._json({'error': 'ids must be a list'}, 400)
+            new_ids = [str(x) for x in new_ids]
+            with RADIO_LOCK:
+                cur = radio_playlist_load()
+                if len(new_ids) != len(cur) or set(new_ids) != set(cur):
+                    return self._json({'error': 'ids must be the current playlist, reordered'}, 400)
+                kept = radio_playlist_save(new_ids)
+            radio_schedule_export(kept)
+            return self._json({'ok': True, 'ids': kept})
+        if p == '/api/fusion/suggest':
+            return self._json({'draft': fusion_draft(body.get('a', ''), body.get('b', ''), body.get('lead', 'a'))})
+        if p == '/api/fusion/lyrics':
+            a, b = body.get('a', ''), body.get('b', '')
+            lead = body.get('lead', 'a')
+            starter = next((s for s in STARTERS if {s['a'], s['b']} == {a, b}), None)
+            if starter and starter.get('lyrics') and not body.get('force_llm'):
+                return self._json({'lyrics': starter['lyrics'], 'source': 'starter'})
+            try:
+                text, model = lyrics_llm(a, b, lead, body.get('duration_sec'), body.get('caption') or '')
+                return self._json({'lyrics': text, 'source': 'llm', 'model': model})
+            except Exception as e:
+                return self._json({'lyrics': lyrics_draft(a, b, lead), 'source': 'draft', 'error': str(e)})
+        if p.startswith('/api/jobs/') and p.endswith('/cover'):
+            jid = p[len('/api/jobs/'):-len('/cover')]
+            job = JOBS.get(jid)
+            if not job or job.get('kind') != 'music' or not job.get('a') or not job.get('b'):
+                return self._json({'error': 'not found'}, 404)
+            job_update(jid, cover_status='queued', cover_error=None)
+            threading.Thread(target=mashup_cover_thread, args=(jid,), daemon=True).start()
+            return self._json({'ok': True})
+        if p == '/api/artists/add':
+            # add a new band to the catalog: MusicBrainz genres + album art + qwen4 caption + pairings
+            global CATALOG
+            name = (body.get('name') or '').strip()
+            hint = (body.get('hint') or '').strip()
+            if not name:
+                return self._json({'error': 'artist name required'}, 400)
+            try:
+                res = add_artist.add_artist(REPO, name, hint, LLM_API, LLM_MODEL,
+                                            log=lambda m: print(f'add-artist {name}: {m}', flush=True))
+            except add_artist.AddError as e:
+                return self._json({'error': str(e)}, 400)
+            except Exception as e:
+                traceback.print_exc()
+                return self._json({'error': f'{type(e).__name__}: {e}'[:300]}, 500)
+            CATALOG = load_catalog()
+            rec = res['artist']
+            return self._json({
+                'ok': True,
+                'artist': {k: rec.get(k) for k in ('artist', 'style', 'caption', 'entries', 'unique_titles')},
+                'art': f"/art/{slug(rec['artist'])}.jpg" if rec.get('art_source') else None,
+                'art_source': res.get('art_source'), 'mbid': res.get('mbid') or '',
+                'genres': res.get('genres', []), 'tracks': res.get('tracks', 0),
+                'pairings': res.get('pairings', []),
+            })
+        if p == '/api/jobs/music':
+            caption = (body.get('caption') or '').strip()
+            if not caption:
+                return self._json({'error': 'caption required'}, 400)
+            dur = body.get('duration_sec', 200)
+            if not (15 <= float(dur) <= 600):
+                return self._json({'error': 'duration_sec must be 15-600'}, 400)
+            try:
+                steps = int(body.get('steps', 15))
+            except (TypeError, ValueError):
+                steps = 0
+            if not (1 <= steps <= 60):
+                return self._json({'error': 'steps must be 1-60'}, 400)
+            jid = job_new('music', {
+                'caption': caption, 'lyrics': body.get('lyrics') or '',
+                'duration_sec': float(dur), 'seed': int(body.get('seed', 42)),
+                'steps': steps,
+                'label': body.get('label', '')[:80], 'a': body.get('a', ''), 'b': body.get('b', ''),
+                'lead': body.get('lead', '')})
+            MUSIC_Q.append(jid)
+            return self._json({'job_id': jid})
+        if p == '/api/covers/delete':
+            jid = (body.get('id') or '').strip()
+            job = JOBS.get(jid)
+            if not job:
+                return self._json({'error': 'not found'}, 404)
+            if job.get('kind') == 'cover':
+                with JOBS_LOCK:
+                    JOBS.pop(jid, None)
+                    jobs_save()
+            elif job.get('kind') == 'music':
+                with JOBS_LOCK:
+                    for k in ('cover_status', 'cover_url', 'cover_bytes', 'cover_wall_s',
+                              'cover_started', 'cover_prompt_used', 'cover_error'):
+                        JOBS[jid].pop(k, None)
+                    jobs_save()
+            else:
+                return self._json({'error': 'not a cover'}, 400)
+            try:
+                os.remove(os.path.join(DATA, 'covers', jid + '.png'))
+            except FileNotFoundError:
+                pass
+            return self._json({'ok': True})
+        if p == '/api/jobs/delete':
+            jid = (body.get('id') or '').strip()
+            job = JOBS.get(jid)
+            if not job:
+                return self._json({'error': 'not found'}, 404)
+            if job.get('status') in ('queued', 'rendering'):
+                return self._json({'error': 'job is still active — wait for it to finish'}, 400)
+            with JOBS_LOCK:
+                JOBS.pop(jid, None)
+                jobs_save()
+            for fn in (os.path.join(DATA, 'audio', jid + '.wav'),
+                       os.path.join(DATA, 'audio', jid + '.mp3'),
+                       os.path.join(DATA, 'covers', jid + '.png')):
+                try:
+                    os.remove(fn)
+                except FileNotFoundError:
+                    pass
+            # orphan pruning: drop the job from the published player + re-export
+            with RADIO_LOCK:
+                if jid in radio_playlist_load():
+                    radio_playlist_save([i for i in radio_playlist_load() if i != jid])
+                    radio_schedule_export([jid])
+            return self._json({'ok': True})
+        if p == '/api/jobs/cover':
+            a_slug, b_slug = body.get('a_slug', ''), body.get('b_slug', '')
+            if not a_slug or not b_slug:
+                return self._json({'error': 'a_slug and b_slug required'}, 400)
+            jid = job_new('cover', {
+                'a_slug': a_slug, 'b_slug': b_slug,
+                'prompt': (body.get('prompt') or COVER_PROMPT)[:600],
+                'seed': int(body.get('seed', 42)), 'steps': int(body.get('steps', 16))})
+            IMAGE_Q.append(jid)
+            return self._json({'job_id': jid})
+        return self._json({'error': 'not found'}, 404)
+
+
+def main():
+    jobs_load()
+    # jobs that were still queued when the server stopped keep their place
+    for j in sorted(JOBS.values(), key=lambda x: x['created']):
+        if j.get('status') == 'queued':
+            (MUSIC_Q if j.get('kind') == 'music' else IMAGE_Q).append(j['id'])
+    threading.Thread(target=music_worker, daemon=True).start()
+    threading.Thread(target=image_worker, daemon=True).start()
+    threading.Thread(target=archive_backfill, daemon=True).start()
+    # backfill: done music jobs from before covers-at-mashup-time get theirs now
+    for j in list(JOBS.values()):
+        if (j.get('kind') == 'music' and j.get('status') == 'done' and j.get('a') and j.get('b')
+                and not j.get('cover_status')):
+            threading.Thread(target=mashup_cover_thread, args=(j['id'],), daemon=True).start()
+    srv = ThreadingHTTPServer((RADIO_HOST, PORT), Handler)
+    # First-run provisioning resumes on boot ONLY when a run was in flight
+    # (crash/restart mid-run); otherwise it is user-triggered from the UI.
+    if provision.load_status(DATA).get('running'):
+        provision.start(DATA, REPO, LLM_API, LLM_MODEL)
+        print('setup: resuming first-run provisioning (a run was in flight)', flush=True)
+    if RADIO_HOST not in ('127.0.0.1', 'localhost', '::1') and not PASSWORD:
+        print(f'WARNING: binding {RADIO_HOST} with no password — '
+              'set RADIO_PASSWORD or bind 127.0.0.1', flush=True)
+    print(f'ai-radio fusion desk on http://{RADIO_HOST}:{PORT} '
+          f'(music={MUSIC_API or "not configured"} image={IMAGE_API or "not configured"} '
+          f'llm={LLM_API or "not configured"})', flush=True)
+    srv.serve_forever()
+
+
+if __name__ == '__main__':
+    main()

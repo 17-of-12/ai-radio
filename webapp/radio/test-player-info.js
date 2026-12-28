@@ -1,0 +1,968 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+/* test-player-info.js — headless harness for player-info.js.
+ *
+ * Stubs a minimal DOM (elements, #rows, dialog, MutationObserver, fetch,
+ * window/location) and proves, against a 7-track sample page, that:
+ *   A. norm() mapping: every playlist src matches a JSON key
+ *   B. decoration: info-btn + dl-btn appended after button.track on the
+ *      playlist rows, not on the row past the playlist end; href/download/
+ *      aria correct
+ *   C. ?local mode: no decoration at all
+ *   D. blob: cover rows are skipped
+ *   E. MutationObserver re-decorates after a rows rebuild; no duplicates
+ *   F. info button opens the #track-info dialog with the right content;
+ *      backdrop click closes it
+ *   G. all strings are escaped (no raw HTML injection into the dialog)
+ *   H. missing radio-info.json bails silently (music still plays)
+ *   I. window.RADIO_DESK adds the "open in fusion desk" link, and only then
+ *
+ * Data source — never a hardcoded host path:
+ *   node test-player-info.js [/path/to/radio]
+ * When the given dir (default: this directory) holds a non-empty playlist.js
+ * AND a radio-info.json, the harness tests that real exported page (the dev
+ * tree's local export). Otherwise it falls back to the self-contained
+ * 7-track fixture embedded below (a sample of the project's own generated
+ * export data) — a clean checkout ships an empty playlist and no
+ * radio-info.json, and the assertions are written against the fixture.
+ *
+ * Run: node webapp/radio/test-player-info.js   (from any cwd)
+ */
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+
+const MODULE = path.join(__dirname, 'player-info.js');
+const RADIO_DIR = path.resolve(process.argv[2] || __dirname);
+
+let passed = 0, failed = 0;
+function check(name, cond, extra) {
+  if (cond) { passed++; console.log(`  ok  ${name}`); }
+  else { failed++; console.log(`FAIL  ${name}${extra ? ' — ' + extra : ''}`); }
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/* ---------- norm / esc / dlName (independent copies of the module rules) ---------- */
+function norm(s) { return decodeURIComponent(String(s == null ? '' : s)).replace(/^\.\//, ''); }
+function esc(v) {
+  return String(v == null ? '' : v)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+function expectedDlName(entry) {
+  const t = entry && entry.title ? String(entry.title) : 'track';
+  const a = entry && entry.artist ? String(entry.artist) : '';
+  let base = a ? t + ' — ' + a : t;
+  base = base.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '').replace(/\s{2,}/g, ' ').trim();
+  return (base || 'track') + '.mp3';
+}
+
+/* ---------- self-contained fixture (sample of the generated export data) ---------- */
+const FIXTURE_PLAYLIST = [
+  {
+    "title": "Hack The Mainframe",
+    "artist": "The Stupendium \u00d7 Dale Chase, Dual Core, Adam WarRock, YTCracker",
+    "album": "ai-radio fusion desk",
+    "genre": "",
+    "duration": 200.04,
+    "src": "./tracks/01%20-%20Hack-The-Mainframe.mp3",
+    "cover": "./assets/covers/b4f95e7b66e3ab15ecdcd662.png"
+  },
+  {
+    "title": "Never Logging Out",
+    "artist": "The Stupendium \u00d7 Dale Chase, Dual Core, Adam WarRock, YTCracker",
+    "album": "ai-radio fusion desk",
+    "genre": "",
+    "duration": 199.944,
+    "src": "./tracks/02%20-%20Never-Logging-Out.mp3",
+    "cover": "./assets/covers/d896dc267385acadcaa7db42.png"
+  },
+  {
+    "title": "Ghosts Inside the Machine",
+    "artist": "The Stupendium \u00d7 Steam powered giraffe",
+    "album": "ai-radio fusion desk",
+    "genre": "",
+    "duration": 199.704,
+    "src": "./tracks/03%20-%20Ghosts-Inside-the-Machine.mp3",
+    "cover": "./assets/covers/aad4a04b2d0f8dcdf37ad4a7.png"
+  },
+  {
+    "title": "I Am The Engine",
+    "artist": "The Stupendium \u00d7 The Cog is Dead",
+    "album": "ai-radio fusion desk",
+    "genre": "",
+    "duration": 199.632,
+    "src": "./tracks/04%20-%20I-Am-The-Engine.mp3",
+    "cover": "./assets/covers/758673ce60b47c5d4e31a346.png"
+  },
+  {
+    "title": "Dual Core Split Stream",
+    "artist": "Dale Chase, Dual Core, Adam WarRock, YTCracker \u00d7 Dr. Awkward",
+    "album": "ai-radio fusion desk",
+    "genre": "",
+    "duration": 199.992,
+    "src": "./tracks/05%20-%20Dual-Core-Split-Stream.mp3",
+    "cover": "./assets/covers/338eda103343ba5b3ee2636f.png"
+  },
+  {
+    "title": "Rewrite the Plan",
+    "artist": "The Stupendium \u00d7 Flobots",
+    "album": "ai-radio fusion desk",
+    "genre": "",
+    "duration": 199.512,
+    "src": "./tracks/06%20-%20Rewrite-the-Plan.mp3",
+    "cover": "./assets/covers/32b7a34aeea0674c8350254c.png"
+  },
+  {
+    "title": "Living Inside the Machine",
+    "artist": "The Stupendium \u00d7 Abney Park",
+    "album": "ai-radio fusion desk",
+    "genre": "",
+    "duration": 199.68,
+    "src": "./tracks/07%20-%20Living-Inside-the-Machine.mp3",
+    "cover": "./assets/covers/a607528b47bc059aaac93a88.png"
+  }
+];
+const FIXTURE_INFO = {
+ "generated": 1798455845,
+ "tracks": [
+  {
+   "src": "tracks/01 - Hack-The-Mainframe.mp3",
+   "job_id": "20261222-221502-5312c1",
+   "title": "Hack The Mainframe",
+   "lead": "a",
+   "duration_sec": 200.0,
+   "seed": 42,
+   "steps": 60,
+   "caption": "Nerdcore hip hop over a crisp hybrid beat: male rap lead vocal, snare, synth, bass carrying the melody. Nerdcore hip hop supergroup counterpoint from the hip hop side \u2014 boom-bap pulse, synth, drums, bass answering between phrases. Shared ground: boom-bap, rap, hip hop, synth. Mix: crisp, polished, cinematic color.",
+   "lyrics": "[Verse 1 - Lead Male Rap, Snare and Synth]\nI'm deep in the code past midnight\nDebugging my way through the night\nThe syntax is screaming at me\nBut I won't let the machine defeat me\n\n[Verse 2 - Counterpoint Male Rap, Bass and Drums]\nStack frames till the render is done\nCompiling the war underneath the sun\nI'm grinding the logic, no mercy in me\nThe mainframe shakes when I'm spittin' free\n\n[Chorus - Lead Male Rap with Shouts, Synth and Snare]\nWe hack the mainframe, break free\nUpload the soul and we live endlessly\nWe hack the mainframe, break free\nThe circuit's ours, it's analog to G\n\n[Verse 3 - Counterpoint Male Rap, Punchy Drums]\nPixel by pixel I'm building the gate\nA thousand keystrokes and I seal your fate\nThe server is humming a battle hymn\nWe're ghost in the shell and we won't quit\n\n[Chorus - Lead Male Rap with Shouts, Synth and Snare]\nWe hack the mainframe, break free\nUpload the soul and we live endlessly\nWe hack the mainframe, break free\nThe circuit's ours, it's analog to G\n\n[Bridge - Lead Male Rap, Cinematic Synth]\nThe firewall's down, we've breached the core\nOne more level then we're at the door\nThe binary's beating like a heart\nThis nerdcore anthem tears apart\n\n[Verse 4 - Counterpoint Male Rap, Aggressive Drums]\nRolled credits on a world that we made\nBut every player knows the debt we paid\nThe save file's corrupted, load it again\nWe'll fight through the sequel till we transcend\n\n[Chorus - Lead Male Rap with Shouts, Synth and Snare]\nWe hack the mainframe, break free\nUpload the soul and we live endlessly\nWe hack the mainframe, break free\nThe circuit's ours, it's analog to G\n\n[Outro - Lead and Counterpoint Male Rap, Snare Fade]\nSo raise your controller to the screen\nWe're the wildest ones that you've ever seen\nThe mainframe's dead but the music stays\nWe'll hack the mainframe for endless days",
+   "artists": [
+    {
+     "name": "The Stupendium",
+     "role": "a",
+     "style": "Nerdcore hip hop over a crisp hybrid beat",
+     "about": "The Stupendium crafts nerdcore hip hop that fuses hard trap hats and 808 kicks with boom-bap snare and chiptune synth leads, all polished with a glossy video-game sheen. His rapid-fire male rap stacks into shouts and layered harmonies, building wry, cinematic verses into big anthemic hooks. Tracks like The Fine Print showcase taut lyricism over a crisp hybrid beat where orchestral hits and fat sub bass collide with 8-bit nostalgia.",
+     "links": {
+      "homepage": "https://www.stupendiumstore.com/",
+      "wikipedia": "",
+      "wikidata": "",
+      "bandcamp": "",
+      "youtube": "https://www.youtube.com/channel/UCvbc2N6biTMUDFE_b79TPbw",
+      "soundcloud": ""
+     },
+     "members": []
+    },
+    {
+     "name": "Dale Chase, Dual Core, Adam WarRock, YTCracker",
+     "role": "b",
+     "style": "Nerdcore hip hop supergroup",
+     "about": "Dale Chase, Dual Core, Adam WarRock and YTCracker form a nerdcore hip hop supergroup whose track Goblin Town pits four male MCs against each other in rapid battle-rap exchanges over chiptune-flavoured synth stabs, punchy boom-bap drums and a sub-bass loop. Voices shift from nasal and hyper-articulate to lazy drawl to aggressive barked punchlines, stacking into unison shouts on the hook. The result is geeky one-upmanship that is tense and comic.",
+     "links": {
+      "homepage": "",
+      "wikipedia": "",
+      "wikidata": "",
+      "bandcamp": "",
+      "youtube": "",
+      "soundcloud": ""
+     },
+     "members": [
+      {
+       "artist": "Dale Chase",
+       "mbid": "28166e4f-c77f-4cb4-86b9-4d7d3060583c",
+       "links": {
+        "homepage": "http://www.dalechase.com/",
+        "wikipedia": "",
+        "wikidata": "",
+        "bandcamp": "https://dchase.bandcamp.com/",
+        "youtube": "https://www.youtube.com/user/dalechase",
+        "soundcloud": ""
+       },
+       "mb_status": "ok",
+       "about": "Dale Chase is one of four male MCs in this nerdcore hip hop supergroup, trading rapid battle-rap verses over chiptune-flavoured video-game synth stabs and punchy boom-bap drums. The delivery shifts from nasal, hyper-articulate flow to a lazy drawl to aggressive barked punchlines, stacking into unison shouts on the hook with dry upfront vocals and sidechained synths. Goblin Town showcases the group's geeky one-upmanship, tense and comic at once.",
+       "about_source": "llm"
+      },
+      {
+       "artist": "Dual Core",
+       "mbid": "576aa78a-d1af-495b-8d9b-f6d31f70920a",
+       "links": {
+        "homepage": "http://dualcoremusic.com/",
+        "wikipedia": "https://en.wikipedia.org/wiki/Dual_Core_(hip-hop_duo)",
+        "wikidata": "https://www.wikidata.org/wiki/Q19826495",
+        "bandcamp": "https://dualcoremusic.bandcamp.com/",
+        "youtube": "https://www.youtube.com/channel/UCnTLCWPufObPU5fQ7IGHDLQ",
+        "soundcloud": "https://soundcloud.com/dualcoremusic"
+       },
+       "mb_status": "ok",
+       "about": "Dual Core is one half of a four-MC nerdcore hip hop supergroup credit alongside Dale Chase, Adam WarRock and YTCracker. On Goblin Town, nasal and hyper-articulate verses trade off over chiptune-flavoured synth stabs, punchy boom-bap drums and a sub-bass loop, each rapper's entrance punctuated by a hard beat drop. Geeky one-upmanship runs tense and comic at once, building into a unison shout on the hook.",
+       "about_source": "llm"
+      },
+      {
+       "artist": "Adam WarRock",
+       "mbid": "665e5453-f8c3-4e20-94c9-f1397bcd52f7",
+       "links": {
+        "homepage": "http://www.adamwarrock.com/",
+        "wikipedia": "https://en.wikipedia.org/wiki/Adam_WarRock",
+        "wikidata": "https://www.wikidata.org/wiki/Q19698507",
+        "bandcamp": "https://adamwarrock.bandcamp.com/",
+        "youtube": "",
+        "soundcloud": ""
+       },
+       "mb_status": "ok",
+       "about": "Adam WarRock is one of four male MCs in a nerdcore hip hop supergroup, trading rapid battle-rap verses with the other credited artists over chiptune-flavoured video-game synth stabs, punchy boom-bap drums and a sub-bass loop. On Goblin Town the voices alternate between nasal hyper-articulation, a lazy drawl and an aggressive barked punchline, stacking into a unison shout on the hook with dry upfront vocals and sidechained synths.",
+       "about_source": "llm"
+      },
+      {
+       "artist": "YTCracker",
+       "mbid": "eb2fe2dc-00e1-4ea0-b64e-108974b5be85",
+       "links": {
+        "homepage": "http://www.ytcracker.com/",
+        "wikipedia": "https://en.wikipedia.org/wiki/YTCracker",
+        "wikidata": "https://www.wikidata.org/wiki/Q8046034",
+        "bandcamp": "https://ytcracker.bandcamp.com/",
+        "youtube": "https://www.youtube.com/user/nerdysouth",
+        "soundcloud": "https://soundcloud.com/ytcracker"
+       },
+       "mb_status": "ok",
+       "about": "YTCracker is one of four MCs in a nerdcore hip hop supergroup, trading rapid battle-rap verses with fellow rappers on Goblin Town. The track layers chiptune-flavoured video-game synth stabs over punchy boom-bap drums and a sub-bass loop, with nasal, hyper-articulate and aggressively barked deliveries stacking into a unison hook shout. The result is geeky one-upmanship that is simultaneously tense and comic, each rapper's entrance punctuated by a.",
+       "about_source": "llm"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "src": "tracks/02 - Never-Logging-Out.mp3",
+   "job_id": "20261227-114745-629632",
+   "title": "Never Logging Out",
+   "lead": "a",
+   "duration_sec": 200.0,
+   "seed": 42,
+   "steps": 60,
+   "caption": "",
+   "lyrics": "[Verse 1 - Vocals]\nFixture verse for the harness\n",
+   "artists": [
+    {
+     "name": "The Stupendium",
+     "role": "a",
+     "style": "Nerdcore hip hop over a crisp hybrid beat",
+     "about": "The Stupendium crafts nerdcore hip hop that fuses hard trap hats and 808 kicks with boom-bap snare and chiptune synth leads, all polished with a glossy video-ga",
+     "links": {
+      "homepage": "https://www.stupendiumstore.com/",
+      "wikipedia": "",
+      "wikidata": "",
+      "bandcamp": "",
+      "youtube": "https://www.youtube.com/channel/UCvbc2N6biTMUDFE_b79TPbw",
+      "soundcloud": ""
+     },
+     "members": []
+    },
+    {
+     "name": "Dale Chase, Dual Core, Adam WarRock, YTCracker",
+     "role": "b",
+     "style": "Nerdcore hip hop supergroup",
+     "about": "Dale Chase, Dual Core, Adam WarRock and YTCracker form a nerdcore hip hop supergroup whose track Goblin Town pits four male MCs against each other in rapid batt",
+     "links": {
+      "homepage": "",
+      "wikipedia": "",
+      "wikidata": "",
+      "bandcamp": "",
+      "youtube": "",
+      "soundcloud": ""
+     },
+     "members": []
+    }
+   ]
+  },
+  {
+   "src": "tracks/03 - Ghosts-Inside-the-Machine.mp3",
+   "job_id": "20261227-101804-baea99",
+   "title": "Ghosts Inside the Machine",
+   "lead": "a",
+   "duration_sec": 200.0,
+   "seed": 42,
+   "steps": 60,
+   "caption": "",
+   "lyrics": "[Verse 1 - Vocals]\nFixture verse for the harness\n",
+   "artists": [
+    {
+     "name": "The Stupendium",
+     "role": "a",
+     "style": "Nerdcore hip hop over a crisp hybrid beat",
+     "about": "The Stupendium crafts nerdcore hip hop that fuses hard trap hats and 808 kicks with boom-bap snare and chiptune synth leads, all polished with a glossy video-ga",
+     "links": {
+      "homepage": "https://www.stupendiumstore.com/",
+      "wikipedia": "",
+      "wikidata": "",
+      "bandcamp": "",
+      "youtube": "https://www.youtube.com/channel/UCvbc2N6biTMUDFE_b79TPbw",
+      "soundcloud": ""
+     },
+     "members": []
+    },
+    {
+     "name": "Steam Powered Giraffe",
+     "role": "b",
+     "style": "Vaudeville theatre rock with steampunk cabaret flourish",
+     "about": "Steam Powered Giraffe are a steampunk animatronic band whose vaudevillian rock fuses punchy barbershop harmonies and comic patter delivery with pump organ, tuba",
+     "links": {
+      "homepage": "http://www.steampoweredgiraffe.com/",
+      "wikipedia": "https://en.wikipedia.org/wiki/Steam_Powered_Giraffe",
+      "wikidata": "https://www.wikidata.org/wiki/Q4167927",
+      "bandcamp": "https://steampoweredgiraffe.bandcamp.com/",
+      "youtube": "https://www.youtube.com/channel/UCS6RRU53yk8AEXmpmh0DpIw",
+      "soundcloud": ""
+     },
+     "members": []
+    }
+   ]
+  },
+  {
+   "src": "tracks/04 - I-Am-The-Engine.mp3",
+   "job_id": "20261227-101927-d62ddf",
+   "title": "I Am The Engine",
+   "lead": "a",
+   "duration_sec": 200.0,
+   "seed": 42,
+   "steps": 60,
+   "caption": "",
+   "lyrics": "[Verse 1 - Vocals]\nFixture verse for the harness\n",
+   "artists": [
+    {
+     "name": "The Stupendium",
+     "role": "a",
+     "style": "Nerdcore hip hop over a crisp hybrid beat",
+     "about": "The Stupendium crafts nerdcore hip hop that fuses hard trap hats and 808 kicks with boom-bap snare and chiptune synth leads, all polished with a glossy video-ga",
+     "links": {
+      "homepage": "https://www.stupendiumstore.com/",
+      "wikipedia": "",
+      "wikidata": "",
+      "bandcamp": "",
+      "youtube": "https://www.youtube.com/channel/UCvbc2N6biTMUDFE_b79TPbw",
+      "soundcloud": ""
+     },
+     "members": []
+    },
+    {
+     "name": "The Cog is Dead",
+     "role": "b",
+     "style": "Steampunk power-cabaret punk",
+     "about": "The Cog is Dead serve up steampunk power-cabaret punk where rapid-fire banjo and accordion collide with driving power chords, blaring trumpets, and relentless k",
+     "links": {
+      "homepage": "http://www.thecogisdead.com/",
+      "wikipedia": "",
+      "wikidata": "",
+      "bandcamp": "https://thecogisdead.bandcamp.com/",
+      "youtube": "",
+      "soundcloud": ""
+     },
+     "members": []
+    }
+   ]
+  },
+  {
+   "src": "tracks/05 - Dual-Core-Split-Stream.mp3",
+   "job_id": "20261227-114637-60a9f8",
+   "title": "Dual Core Split Stream",
+   "lead": "a",
+   "duration_sec": 200.0,
+   "seed": 42,
+   "steps": 60,
+   "caption": "",
+   "lyrics": "[Verse 1 - Vocals]\nFixture verse for the harness\n",
+   "artists": [
+    {
+     "name": "Dale Chase, Dual Core, Adam WarRock, YTCracker",
+     "role": "a",
+     "style": "Nerdcore hip hop supergroup",
+     "about": "Dale Chase, Dual Core, Adam WarRock and YTCracker form a nerdcore hip hop supergroup whose track Goblin Town pits four male MCs against each other in rapid batt",
+     "links": {
+      "homepage": "",
+      "wikipedia": "",
+      "wikidata": "",
+      "bandcamp": "",
+      "youtube": "",
+      "soundcloud": ""
+     },
+     "members": []
+    },
+    {
+     "name": "Dr. Awkward",
+     "role": "b",
+     "style": "Nerdcore hip hop",
+     "about": "Dr. Awkward delivers nerdcore hip hop built on crunchy video-game synth leads and chopped vocal loops riding hard, bouncy boom-bap beats with live-sounding brea",
+     "links": {
+      "homepage": "http://www.drawkward.com/",
+      "wikipedia": "",
+      "wikidata": "",
+      "bandcamp": "https://docawkward.bandcamp.com/",
+      "youtube": "https://www.youtube.com/user/NextGenDoc",
+      "soundcloud": "https://soundcloud.com/dr_awkward"
+     },
+     "members": []
+    }
+   ]
+  },
+  {
+   "src": "tracks/06 - Rewrite-the-Plan.mp3",
+   "job_id": "20261227-091619-24b30c",
+   "title": "Rewrite the Plan",
+   "lead": "a",
+   "duration_sec": 200.0,
+   "seed": 42,
+   "steps": 60,
+   "caption": "",
+   "lyrics": "[Verse 1 - Vocals]\nFixture verse for the harness\n",
+   "artists": [
+    {
+     "name": "The Stupendium",
+     "role": "a",
+     "style": "Nerdcore hip hop over a crisp hybrid beat",
+     "about": "The Stupendium crafts nerdcore hip hop that fuses hard trap hats and 808 kicks with boom-bap snare and chiptune synth leads, all polished with a glossy video-ga",
+     "links": {
+      "homepage": "https://www.stupendiumstore.com/",
+      "wikipedia": "",
+      "wikidata": "",
+      "bandcamp": "",
+      "youtube": "https://www.youtube.com/channel/UCvbc2N6biTMUDFE_b79TPbw",
+      "soundcloud": ""
+     },
+     "members": []
+    },
+    {
+     "name": "Flobots",
+     "role": "b",
+     "style": "Political rap rock fusion",
+     "about": "Flobots are a Denver-based rap rock collective fusing politically charged hip hop with live instrumentation including electric violin, brass, and distorted guit",
+     "links": {
+      "homepage": "http://flobots.com/",
+      "wikipedia": "https://en.wikipedia.org/wiki/Flobots",
+      "wikidata": "https://www.wikidata.org/wiki/Q675787",
+      "bandcamp": "https://flobots.bandcamp.com/",
+      "youtube": "https://www.youtube.com/channel/UC98vZj6CdH0QkHFP0pYLivw",
+      "soundcloud": ""
+     },
+     "members": []
+    }
+   ]
+  },
+  {
+   "src": "tracks/07 - Living-Inside-the-Machine.mp3",
+   "job_id": "20261227-102159-acf98e",
+   "title": "Living Inside the Machine",
+   "lead": "a",
+   "duration_sec": 200.0,
+   "seed": 42,
+   "steps": 60,
+   "caption": "",
+   "lyrics": "[Verse 1 - Vocals]\nFixture verse for the harness\n",
+   "artists": [
+    {
+     "name": "The Stupendium",
+     "role": "a",
+     "style": "Nerdcore hip hop over a crisp hybrid beat",
+     "about": "The Stupendium crafts nerdcore hip hop that fuses hard trap hats and 808 kicks with boom-bap snare and chiptune synth leads, all polished with a glossy video-ga",
+     "links": {
+      "homepage": "https://www.stupendiumstore.com/",
+      "wikipedia": "",
+      "wikidata": "",
+      "bandcamp": "",
+      "youtube": "https://www.youtube.com/channel/UCvbc2N6biTMUDFE_b79TPbw",
+      "soundcloud": ""
+     },
+     "members": []
+    },
+    {
+     "name": "Abney Park",
+     "role": "b",
+     "style": "Steampunk industrial folk",
+     "about": "Abney Park crafts steampunk industrial folk where a gravelly male voice narrates tales over a steady programmed stomp, violin winding around the edges of each l",
+     "links": {
+      "homepage": "http://www.abneypark.com/",
+      "wikipedia": "https://en.wikipedia.org/wiki/Abney_Park_(band)",
+      "wikidata": "https://www.wikidata.org/wiki/Q322569",
+      "bandcamp": "",
+      "youtube": "https://www.youtube.com/channel/UC4LExpRQp72f5hMJgIVsrwg",
+      "soundcloud": ""
+     },
+     "members": []
+    }
+   ]
+  }
+ ]
+};
+
+/* ---------- page data: real export if present, else the fixture ---------- */
+function loadPageData(dir) {
+  const plPath = path.join(dir, 'playlist.js');
+  const infoPath = path.join(dir, 'radio-info.json');
+  if (!fs.existsSync(plPath) || !fs.existsSync(infoPath)) return null;
+  let playlist;
+  try {
+    const window = {};
+    new Function('window', fs.readFileSync(plPath, 'utf8'))(window);
+    playlist = window.FUSION_PLAYLIST;
+  } catch { return null; }
+  if (!Array.isArray(playlist) || playlist.length === 0) return null;
+  try {
+    const infoDoc = JSON.parse(fs.readFileSync(infoPath, 'utf8'));
+    if (!Array.isArray(infoDoc.tracks)) return null;
+    return { playlist, infoDoc, real: true };
+  } catch { return null; }
+}
+
+/* ---------- minimal fake DOM ---------- */
+class FakeEl {
+  constructor(tag) {
+    this.tagName = String(tag).toUpperCase();
+    this.children = [];
+    this.dataset = {};
+    this.attrs = {};
+    this.listeners = {};
+    this.parentNode = null;
+    this._innerHTML = '';
+    this._text = '';
+    this.className = '';
+    this.open = false;
+  }
+  get classList() {
+    const self = this;
+    const set = () => new Set(String(self.className || '').split(/\s+/).filter(Boolean));
+    return {
+      add: (c) => { const s = set(); s.add(c); self.className = [...s].join(' '); },
+      remove: (c) => { const s = set(); s.delete(c); self.className = [...s].join(' '); },
+      contains: (c) => set().has(c),
+      toggle: (c, force) => {
+        const s = set();
+        const want = force !== undefined ? !!force : !s.has(c);
+        if (want) s.add(c); else s.delete(c);
+        self.className = [...s].join(' ');
+        return want;
+      },
+    };
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k === 'id') this.id = String(v); }
+  getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+  hasAttribute(k) { return k in this.attrs; }
+  appendChild(c) {
+    if (c.parentNode) c.parentNode._remove(c);
+    c.parentNode = this; this.children.push(c); return c;
+  }
+  append(...cs) { cs.forEach((c) => this.appendChild(c)); }
+  _remove(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); }
+  insertBefore(c, ref) {
+    if (c.parentNode) c.parentNode._remove(c);
+    c.parentNode = this;
+    if (!ref || !this.children.includes(ref)) this.children.push(c);
+    else this.children.splice(this.children.indexOf(ref), 0, c);
+    return c;
+  }
+  insertAdjacentElement(pos, node) {
+    if (!this.parentNode) return node;
+    if (node.parentNode) node.parentNode._remove(node);
+    const i = this.parentNode.children.indexOf(this);
+    if (pos === 'afterend') this.parentNode.children.splice(i + 1, 0, node);
+    else if (pos === 'beforebegin') this.parentNode.children.splice(i, 0, node);
+    else throw new Error('insertAdjacentElement: unsupported position ' + pos);
+    node.parentNode = this.parentNode;
+    return node;
+  }
+  get nextSibling() {
+    if (!this.parentNode) return null;
+    const i = this.parentNode.children.indexOf(this);
+    return this.parentNode.children[i + 1] || null;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (n) => { for (const c of n.children) { if (matches(c, sel)) out.push(c); walk(c); } };
+    walk(this);
+    return out;
+  }
+  addEventListener(t, fn) { (this.listeners[t] = this.listeners[t] || []).push(fn); }
+  dispatch(t, ev = {}) {
+    ev.target = ev.target || this;
+    (this.listeners[t] || []).forEach((fn) => fn(ev));
+  }
+  set innerHTML(v) { this._innerHTML = String(v); this.children.length = 0; }
+  get innerHTML() { return this._innerHTML; }
+  set textContent(v) { this._text = String(v); }
+  get textContent() { return this._text; }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
+}
+const el = (tag) => new FakeEl(tag);
+
+function matches(node, sel) {
+  if (sel.startsWith('#')) {
+    const id = (node.attrs && node.attrs.id) || node.id;
+    return id === sel.slice(1);
+  }
+  if (sel.startsWith('.')) return String(node.className || '').split(/\s+/).includes(sel.slice(1));
+  return node.tagName === sel.toUpperCase();
+}
+
+function makeDocument() {
+  const root = el('html');
+  const body = el('body');
+  root.appendChild(body);
+  const q = (sel) => {
+    const out = [];
+    const walk = (n) => { for (const c of n.children) { if (matches(c, sel)) out.push(c); walk(c); } };
+    walk(root);
+    return out[0] || null;
+  };
+  return { body, createElement: (t) => el(t), querySelector: q, documentElement: root, _root: root };
+}
+
+function makeRow(coverSrc) {
+  const row = el('div'); row.className = 'row';
+  const track = el('button'); track.className = 'track';
+  const img = el('img'); img.src = coverSrc;
+  track.appendChild(img);
+  const copy = el('span'); copy.className = 'copy';
+  track.appendChild(copy);
+  const len = el('span'); len.className = 'length';
+  track.appendChild(len);
+  row.appendChild(track);
+  return row;
+}
+
+/* ---------- environment: fresh globals + fresh module require ---------- */
+function freshEnv({ search = '', playlist, jsonInfo, failFetch = false, radioDesk = false, buildRows = true,
+                    embedded = false, parent = null } = {}) {
+  delete require.cache[MODULE];
+  const doc = makeDocument();
+  const rowsEl = el('div'); rowsEl.setAttribute('id', 'rows');
+  doc.body.appendChild(rowsEl);
+  if (buildRows && playlist) {
+    playlist.forEach((e) => rowsEl.appendChild(makeRow(e.cover || './assets/covers/x.png')));
+  }
+  const window = { FUSION_PLAYLIST: playlist, RADIO_DESK: radioDesk };
+  if (embedded) {
+    /* distinct self/top objects = the page runs inside an iframe. The default
+       environment has self === top (both undefined), so manageMode() — and
+       therefore all manage-mode chrome — is off unless this is passed. */
+    window.self = {};
+    window.top = {};
+  }
+  if (parent) window.parent = parent;
+  const location = { search };
+  let obs = null;
+  class MutationObserver {
+    constructor(cb) { this.cb = cb; obs = this; }
+    observe() {}
+  }
+  global.window = window;
+  global.document = doc;
+  global.location = location;
+  global.MutationObserver = MutationObserver;
+  global.fetch = async (url) => {
+    if (failFetch) throw new Error('offline');
+    if (url !== './radio-info.json') throw new Error('unexpected fetch ' + url);
+    return { ok: true, json: async () => jsonInfo };
+  };
+  require(MODULE);
+  return { doc, rowsEl, window, obs: () => obs, parent };
+}
+
+function decoratedRows(rowsEl) {
+  return rowsEl.querySelectorAll('.row').filter(
+    (r) => r.querySelector('.info-btn') && r.querySelector('.dl-btn'));
+}
+
+/* ---------- run ---------- */
+(async function main() {
+  const page = loadPageData(RADIO_DIR)
+    || { playlist: FIXTURE_PLAYLIST, infoDoc: FIXTURE_INFO, real: false };
+  console.log(page.real
+    ? `data: real exported page at ${RADIO_DIR} (${page.playlist.length} tracks)`
+    : 'data: self-contained fixture (no exported playlist.js + radio-info.json in '
+      + RADIO_DIR + ')');
+  const { playlist, infoDoc } = page;
+  const n = playlist.length;
+
+  /* ---- A. norm() mapping: every playlist src matches a generated key ---- */
+  console.log('\nA. norm() mapping (playlist.js vs radio-info.json)');
+  check('playlist is non-empty', n >= 1, `got ${n}`);
+  const keys = new Set(infoDoc.tracks.map((t) => norm(t.src)));
+  let allMatch = true;
+  for (const e of playlist) {
+    const k = norm(e.src);
+    if (!keys.has(k)) { allMatch = false; console.log('    missing key: ' + k); }
+  }
+  check(`all ${n} normalised playlist srcs are JSON keys`, allMatch);
+  check('JSON has exactly as many tracks as the playlist', infoDoc.tracks.length === n,
+    `json ${infoDoc.tracks.length} vs playlist ${n}`);
+  const sample = norm(playlist[0].src);
+  if (!page.real)
+    check('normalisation decodes %20 and strips ./',
+      sample === 'tracks/01 - Hack-The-Mainframe.mp3', sample);
+  else
+    check('normalised src starts with tracks/', sample.startsWith('tracks/'), sample);
+
+  /* ---- B. decoration in playlist mode ---- */
+  console.log('\nB. decoration (playlist mode)');
+  {
+    const env = freshEnv({ playlist, jsonInfo: infoDoc });
+    env.rowsEl.appendChild(makeRow('./assets/covers/extra.png'));  // row n: past playlist end
+    await sleep(30);
+    const rows = env.rowsEl.querySelectorAll('.row');
+    check(`${n + 1} rows present (${n} playlist + 1 extra)`, rows.length === n + 1,
+      `got ${rows.length}`);
+    check(`exactly ${n} rows decorated`, decoratedRows(env.rowsEl).length === n);
+    check('row past playlist end is not decorated', !rows[n].querySelector('.info-btn'));
+    let okOrder = true, okHref = true, okDl = true, okAria = true;
+    for (let i = 0; i < n; i++) {
+      const row = rows[i];
+      if (row.children[1] && row.children[1].className !== 'info-btn') okOrder = false;
+      if (row.children[2] && row.children[2].className !== 'dl-btn') okOrder = false;
+      const dl = row.querySelector('.dl-btn');
+      if (dl && dl.getAttribute('href') !== playlist[i].src) okHref = false;
+      if (dl && dl.getAttribute('download') !== expectedDlName(playlist[i])) {
+        okDl = false; console.log(`    row ${i} download=${dl && dl.getAttribute('download')}`);
+      }
+      if (dl && dl.getAttribute('aria-label') !== 'Download MP3') okAria = false;
+      const ib = row.querySelector('.info-btn');
+      if (ib && ib.getAttribute('aria-label') !== 'Track info') okAria = false;
+    }
+    check('buttons appended after button.track, in order info→dl', okOrder);
+    check('dl href === entry.src on all rows', okHref);
+    check('download filename "Title — A × B.mp3" on all rows', okDl);
+    check('aria-labels set (Track info / Download MP3)', okAria);
+    if (!page.real) {
+      const firstDl = rows[0].querySelector('.dl-btn').getAttribute('download');
+      check('download name sample looks right',
+        firstDl === 'Hack The Mainframe — The Stupendium × Dale Chase, Dual Core, Adam WarRock, YTCracker.mp3',
+        firstDl);
+    }
+
+    /* ---- E. observer re-decorates a wholesale rebuild, no duplicates ---- */
+    console.log('\nE. MutationObserver re-decoration');
+    const obs = env.obs();
+    check('observer was created on #rows', !!obs);
+    env.rowsEl.children.length = 0;
+    playlist.forEach((e) => env.rowsEl.appendChild(makeRow(e.cover || './assets/covers/x.png')));
+    obs.cb([], obs);  // what the observer would do after replaceChildren()
+    check(`all ${n} rows re-decorated after rebuild`, decoratedRows(env.rowsEl).length === n);
+    obs.cb([], obs);  // second fire: must not duplicate
+    const dup = env.rowsEl.querySelectorAll('.row').some(
+      (r) => r.querySelectorAll('.info-btn').length !== 1 || r.querySelectorAll('.dl-btn').length !== 1);
+    check('no duplicate buttons after second observer fire', !dup);
+
+    /* ---- F. dialog open / content / backdrop close ---- */
+    console.log('\nF. info dialog');
+    const t0 = infoDoc.tracks[0];
+    const e0 = playlist[0];
+    const ib = env.rowsEl.querySelectorAll('.row')[0].querySelector('.info-btn');
+    ib.dispatch('click', {});
+    const dlg = env.doc.body.querySelector('#track-info');
+    check('dialog #track-info appended to body', !!dlg);
+    check('dialog opened (showModal)', dlg && dlg.open === true);
+    const html = dlg ? dlg.innerHTML : '';
+    check('title in dialog', html.includes(esc(t0.title || e0.title)), t0.title);
+    check('artist line in dialog', html.includes(esc(e0.artist)));
+    const d = (() => {
+      const sec = t0.duration_sec;
+      if (typeof sec !== 'number' || !isFinite(sec) || sec < 0) return '';
+      const s = Math.round(sec);
+      return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+    })();
+    if (d) check(`duration chip (${d})`, html.includes(d));
+    if (t0.seed != null) check('seed chip', html.includes('seed ' + t0.seed));
+    if (t0.steps != null) check('steps chip', html.includes(t0.steps + ' steps'));
+    const artists = Array.isArray(t0.artists) ? t0.artists : [];
+    for (const a of artists) {
+      if (a.name) check(`artist name block (${a.name})`, html.includes(esc(a.name)));
+      if (a.style) check(`style rendered (${a.name})`, html.includes(esc(a.style)));
+      for (const m of a.members || []) {
+        const mn = m.name || m.artist;
+        if (mn) check(`compound credit member rendered (${mn})`, html.includes(esc(mn)));
+      }
+    }
+    const wantLinks = [];
+    for (const a of artists) {
+      for (const v of Object.values(a.links || {})) if (v) wantLinks.push(v);
+      for (const m of a.members || [])
+        for (const v of Object.values(m.links || {})) if (v) wantLinks.push(v);
+    }
+    check(`${wantLinks.length} attribution link(s) rendered`,
+      wantLinks.length > 0 && wantLinks.every((u) => html.includes(esc(u))));
+    check('about rendered', html.includes('ti-about'));
+    const firstLyricLine = String(t0.lyrics || '').trim().split('\n')[0];
+    if (firstLyricLine)
+      check('lyrics in <details> pre',
+        html.includes('<details class="ti-lyrics">') && html.includes(esc(firstLyricLine)));
+    check('download link in dialog', html.includes('ti-dl') && html.includes(esc(e0.src)));
+    check('no RADIO_DESK here → no desk link', !html.includes('Open in fusion desk'));
+    dlg.dispatch('click', { target: dlg });  // backdrop
+    check('backdrop click closes dialog', dlg.open === false);
+
+    /* close button: a bare data-ti-close attribute (value "") must still match —
+       getAttribute() returns "" which is falsy, hasAttribute() is the real test */
+    ib.dispatch('click', {});
+    check('dialog reopened for close-button test', dlg.open === true);
+    const closeBtn = { parentNode: dlg, hasAttribute: (k) => k === 'data-ti-close',
+      getAttribute: (k) => (k === 'data-ti-close' ? '' : null) };
+    dlg.dispatch('click', { target: closeBtn });
+    check('close button click closes dialog', dlg.open === false);
+
+    /* the svg path inside the button (pointer-events:none makes the button the
+       target in a real browser, but walk up from a nested target too) */
+    ib.dispatch('click', {});
+    const pathNode = { parentNode: closeBtn, hasAttribute: () => false, getAttribute: () => null };
+    dlg.dispatch('click', { target: pathNode });
+    check('close via nested svg target closes dialog', dlg.open === false);
+  }
+
+  /* ---- C. ?local mode: no decoration at all ---- */
+  console.log('\nC. ?local mode');
+  {
+    const env = freshEnv({ playlist, jsonInfo: infoDoc, search: '?local' });
+    await sleep(30);
+    check('no buttons in ?local mode', decoratedRows(env.rowsEl).length === 0);
+    check('no dialog created', !env.doc.body.querySelector('#track-info'));
+  }
+
+  /* ---- D. blob: cover rows skipped ---- */
+  console.log('\nD. blob: cover rows');
+  {
+    const env = freshEnv({ playlist, jsonInfo: infoDoc, buildRows: false });
+    env.rowsEl.appendChild(makeRow('blob:null/abc-123'));  // row 0: local file
+    playlist.slice(1).forEach((e) => env.rowsEl.appendChild(makeRow(e.cover || './assets/covers/x.png')));
+    await sleep(30);
+    const rows = env.rowsEl.querySelectorAll('.row');
+    check('blob: row skipped', !rows[0].querySelector('.info-btn'));
+    check(`other ${n - 1} rows still decorated`, decoratedRows(env.rowsEl).length === n - 1);
+  }
+
+  /* ---- G. escaping ---- */
+  console.log('\nG. HTML escaping');
+  {
+    const evil = {
+      title: 'Tom & "Jerry" <b onerror=x>',
+      artist: 'A < B',
+      src: './tracks/t%201.mp3',
+      cover: './assets/covers/e.png'
+    };
+    const evilInfo = {
+      generated: 1,
+      tracks: [{
+        src: 'tracks/t 1.mp3', job_id: 'j1', title: evil.title, lead: 'a',
+        duration_sec: 65, seed: 1, steps: 3, caption: '', lyrics: 'line & "quote" <tag>',
+        artists: [{
+          name: 'A < B', role: 'a', style: 'x & y',
+          about: 'about <img src=onerror>',
+          links: { homepage: 'http://x?a=1&b=2', evil: 'javascript:alert(1)' }, members: []
+        }]
+      }]
+    };
+    const env = freshEnv({ playlist: [evil], jsonInfo: evilInfo });
+    await sleep(30);
+    env.rowsEl.querySelectorAll('.row')[0].querySelector('.info-btn').dispatch('click', {});
+    const html = env.doc.body.querySelector('#track-info').innerHTML;
+    check('title escaped', html.includes(esc(evil.title)));
+    check('no raw <b onerror injection', !html.includes('<b onerror'));
+    check('no raw <img src=onerror injection', !html.includes('<img src=onerror'));
+    check('lyrics escaped', html.includes(esc('line & "quote" <tag>')));
+    check('link href ampersand escaped', html.includes('href="http://x?a=1&amp;b=2"'));
+    check('style escaped', html.includes(esc('x & y')));
+    check('javascript: link value is not rendered as a link',
+      !html.includes('href="javascript:'));
+  }
+
+  /* ---- H. missing JSON bails silently ---- */
+  console.log('\nH. missing radio-info.json');
+  {
+    const env = freshEnv({ playlist, jsonInfo: null, failFetch: true });
+    await sleep(30);
+    check('no buttons when JSON fetch fails', decoratedRows(env.rowsEl).length === 0);
+    check('no dialog, no throw (module bailed silently)',
+      !env.doc.body.querySelector('#track-info'));
+  }
+
+  /* ---- I. RADIO_DESK link ---- */
+  console.log('\nI. RADIO_DESK "open in fusion desk" link');
+  {
+    const env = freshEnv({ playlist, jsonInfo: infoDoc, radioDesk: true });
+    await sleep(30);
+    env.rowsEl.querySelectorAll('.row')[0].querySelector('.info-btn').dispatch('click', {});
+    const html = env.doc.body.querySelector('#track-info').innerHTML;
+    const jobId = infoDoc.tracks[0].job_id;
+    check('desk link present when RADIO_DESK set',
+      html.includes('Open in fusion desk') && html.includes('/?job=' + encodeURIComponent(jobId)), jobId);
+    check('RADIO_DESK but not embedded → still no manage-mode slot',
+      !env.doc.body.querySelector('#desk-add'));
+  }
+
+  /* ---- J. manage mode: embedded in the desk's Radio tab iframe ---- */
+  console.log('\nJ. manage mode (embedded + RADIO_DESK, not ?local)');
+  {
+    const posted = [];
+    const parent = { postMessage: (m, o) => posted.push({ m, o }) };
+    const env = freshEnv({ playlist, jsonInfo: infoDoc, radioDesk: true, embedded: true, parent });
+    await sleep(30);
+    check('html.desk-manage added to documentElement',
+      (env.doc.documentElement.className || '').split(/\s+/).includes('desk-manage'));
+    const slot = env.doc.body.querySelector('#desk-add');
+    check('#desk-add slot rendered', !!slot);
+    const addBtn = env.doc.body.querySelector('#desk-add-btn');
+    check('#desk-add-btn uses the page sprite + label',
+      !!addBtn && addBtn.innerHTML.includes('<use href="#i-plus"/>')
+      && addBtn.innerHTML.includes('Add from library')
+      && addBtn.getAttribute('type') === 'button');
+    check('empty copy hidden when the playlist is non-empty',
+      !!env.doc.body.querySelector('#desk-add-empty')
+      && env.doc.body.querySelector('#desk-add-empty').hidden === true);
+    check('slot lives outside #rows (sibling after it, survives replaceChildren)',
+      slot && slot.parentNode === env.rowsEl.parentNode && env.rowsEl.nextSibling === slot);
+    let okRm = true;
+    for (let i = 0; i < n; i++) {
+      const row = env.rowsEl.querySelectorAll('.row')[i];
+      const rm = row.querySelector('.rm-btn');
+      if (!rm || row.children[3] !== rm || rm.getAttribute('aria-label') !== 'Remove from player') {
+        okRm = false; console.log('    row ' + i + ' rm order: ' + row.children.map((c) => c.className).join(','));
+      }
+    }
+    check(`rm-btn on all ${n} rows, in order track,info,dl,rm`, okRm);
+    slot.dispatch('click', {});
+    check('slot click posts airadio:browseLibrary to the parent',
+      posted.length === 1 && posted[0].m.type === 'airadio:browseLibrary');
+    env.rowsEl.querySelectorAll('.row')[0].querySelector('.rm-btn').dispatch('click', {});
+    check('rm-btn click posts airadio:removeTrack with the row job_id',
+      posted.length === 2 && posted[1].m.type === 'airadio:removeTrack'
+      && posted[1].m.id === infoDoc.tracks[0].job_id);
+  }
+
+  /* ---- K. manage mode stays off where it must: top-level or ?local ---- */
+  console.log('\nK. manage mode off (not embedded / ?local)');
+  {
+    const env = freshEnv({ playlist, jsonInfo: infoDoc, radioDesk: true });  // self === top
+    await sleep(30);
+    check('top-level page: no slot, no desk-manage class',
+      !env.doc.body.querySelector('#desk-add')
+      && !(env.doc.documentElement.className || '').includes('desk-manage'));
+    const r1 = env.rowsEl.querySelectorAll('.row')[1];
+    check('top-level page: rows keep exactly track+info+dl (no rm)',
+      r1.querySelectorAll('button').length + r1.querySelectorAll('a').length === 3
+      && env.rowsEl.querySelectorAll('.rm-btn').length === 0);
+    const env2 = freshEnv({ playlist, jsonInfo: infoDoc, radioDesk: true,
+      embedded: true, search: '?local' });
+    await sleep(30);
+    check('?local in the desk: no slot, no decoration at all',
+      !env2.doc.body.querySelector('#desk-add')
+      && !(env2.doc.documentElement.className || '').includes('desk-manage')
+      && env2.rowsEl.querySelectorAll('.rm-btn').length === 0
+      && env2.rowsEl.querySelectorAll('.info-btn').length === 0);
+    const env3 = freshEnv({ playlist: [], jsonInfo: { tracks: [] },
+      radioDesk: true, embedded: true });
+    await sleep(30);
+    check('empty playlist in the desk: slot rendered, empty copy shown',
+      !!env3.doc.body.querySelector('#desk-add')
+      && env3.doc.body.querySelector('#desk-add-empty').hidden === false);
+  }
+
+  console.log(`\n${passed} passed, ${failed} failed`);
+  process.exit(failed ? 1 : 0);
+})().catch((e) => { console.error('HARNESS CRASH:', e); process.exit(2); });

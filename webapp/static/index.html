@@ -1,0 +1,278 @@
+<!--
+SPDX-License-Identifier: LicenseRef-MITNC-1.1
+Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+-->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ai-radio fusion desk</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="login" class="login hidden">
+  <div class="login-box">
+    <h1>ai-radio fusion desk</h1>
+    <p>password required</p>
+    <input type="password" id="login-pw" placeholder="password">
+    <button id="login-btn">enter</button>
+    <p id="login-err" class="err"></p>
+  </div>
+</div>
+
+<header>
+  <h1>ai-radio <span>fusion desk</span></h1>
+  <nav>
+    <button class="tab active" data-tab="roster">Roster</button>
+    <button class="tab" data-tab="fusion">Fusion</button>
+    <button class="tab" data-tab="covers">Covers</button>
+    <button class="tab" data-tab="queue">Queue <span id="queue-badge" class="badge hidden">0</span></button>
+    <button class="tab" data-tab="library">Library</button>
+    <button class="tab" data-tab="radio">Radio</button>
+  </nav>
+  <div class="header-status" id="header-status">
+    <span id="header-jobs"></span>
+    <span id="setup-bar" class="setup-bar hidden"><div class="pbar setup-pbar"><div class="pbar-fill" id="setup-bar-fill"></div></div></span>
+  </div>
+</header>
+
+<main>
+  <!-- ROSTER -->
+  <section id="tab-roster" class="tabpage">
+    <div id="setup-card" class="setup-card hidden">
+      <div class="setup-head">
+        <span id="setup-text" class="setup-text"></span>
+        <span class="setup-actions">
+          <button id="setup-start" class="small primary">start</button>
+          <button id="setup-stop" class="small danger hidden">stop</button>
+        </span>
+      </div>
+      <div class="pbar"><div class="pbar-fill" id="setup-fill"></div></div>
+      <div class="setup-meta">
+        <span id="setup-current"></span>
+        <span id="setup-log" class="muted small"></span>
+      </div>
+    </div>
+    <div class="toolbar">
+      <input type="search" id="roster-search" placeholder="filter artists, styles, instruments...">
+      <span id="roster-count" class="muted"></span>
+      <button id="add-artist-btn" class="small" title="look up a new band on MusicBrainz, fetch its art, write a caption with qwen4 and add it to the roster">+ add band</button>
+    </div>
+    <div id="roster-grid" class="grid"></div>
+  </section>
+
+  <!-- FUSION -->
+  <section id="tab-fusion" class="tabpage hidden">
+    <div class="fusion-layout">
+      <div class="fusion-sources">
+        <div class="seg" id="src-seg">
+          <button class="active" data-src="starters">Starters</button>
+          <button data-src="artist">Artist</button>
+          <button data-src="compatible">Compatible</button>
+          <button data-src="contrast">Contrast</button>
+          <button data-src="free">Free pick</button>
+        </div>
+        <div class="src-hint muted">Click a pair to load it, then use the A/B cards to pick the lead.</div>
+        <div id="src-starters" class="src-list"></div>
+        <div id="src-artist" class="hidden">
+          <label>Focus artist <input type="text" id="focus-artist" list="artist-datalist" placeholder="pick an artist..."></label>
+          <div id="focus-card" class="focus-card"></div>
+          <div id="partner-list" class="src-list"></div>
+        </div>
+        <div id="src-pairings" class="src-list hidden"></div>
+        <div id="src-free" class="hidden">
+          <label>A <input type="text" id="free-a" list="artist-datalist" placeholder="artist..."></label>
+          <label>B <input type="text" id="free-b" list="artist-datalist" placeholder="artist..."></label>
+          <button id="free-go">Load pair</button>
+        </div>
+        <datalist id="artist-datalist"></datalist>
+      </div>
+
+      <div class="fusion-main">
+        <div class="ab-row">
+          <div class="ab-slot" id="slot-a"><span class="slot-label">A</span><div class="slot-empty">pick an artist</div></div>
+          <div class="lead-pick">
+            <button id="lead-a" class="lead-btn active" title="A's style leads">A leads</button>
+            <button id="lead-b" class="lead-btn" title="B's style leads">B leads</button>
+          </div>
+          <div class="ab-slot" id="slot-b"><span class="slot-label">B</span><div class="slot-empty">pick an artist</div></div>
+        </div>
+        <div id="pair-note" class="pair-note"></div>
+
+        <div class="caption-box">
+          <div class="caption-head">
+            <label for="caption">Caption <span class="muted">(the render prompt — edit freely)</span></label>
+            <button id="suggest-btn" class="small" title="draft from the two artists' trait fields">suggest</button>
+            <span id="caption-count" class="muted"></span>
+          </div>
+          <textarea id="caption" rows="6" placeholder="pick a pair, then suggest or write a caption..."></textarea>
+          <details id="lyrics-details" open>
+            <summary>lyrics — empty = instrumental</summary>
+            <div class="caption-head">
+              <button id="lyrics-btn" class="small" title="write original lyrics with qwen4 (local) from the two artists' traits">write lyrics</button>
+              <span id="lyrics-hint" class="muted small"></span>
+              <span id="lyrics-count" class="muted"></span>
+            </div>
+            <textarea id="lyrics" rows="10" placeholder="press 'write lyrics' or type your own — empty means instrumental"></textarea>
+            <div class="muted small">Section tags assign the singers: [Chorus - Female Lead with Male Baritone]. Write every chorus out in full — the model sings only what is written.</div>
+          </details>
+        </div>
+
+        <div class="render-controls">
+          <div class="ctrl">
+            <label>duration <span id="dur-val">200</span>s</label>
+            <input type="range" id="duration" min="15" max="600" step="5" value="200">
+            <div class="presets">
+              <button class="small preset" data-d="15">15s</button>
+              <button class="small preset" data-d="60">1:00</button>
+              <button class="small preset" data-d="120">2:00</button>
+              <button class="small preset" data-d="200">3:20</button>
+              <button class="small preset" data-d="330">5:30</button>
+            </div>
+          </div>
+          <div class="ctrl">
+            <label>seed</label>
+            <div class="seed-row">
+              <input type="number" id="seed" value="42">
+              <button id="seed-dice" class="small" title="random seed">&#x1F3B2;</button>
+            </div>
+          </div>
+          <div class="ctrl">
+            <label>steps <span class="muted">(15 = default)</span></label>
+            <input type="number" id="steps" value="15" min="1" max="60" step="1"
+                   title="flow-matching solver steps (num_inference_steps) — the model's evaluated default is 15; extra steps barely change wall time">
+          </div>
+          <div class="ctrl grow">
+            <label>label <span class="muted">(optional)</span></label>
+            <input type="text" id="render-label" placeholder="e.g. hollow x unwoman, cello divide">
+          </div>
+          <button id="render-btn" class="primary" disabled>Render</button>
+          <span id="vocals-note" class="warn-text small"></span>
+        </div>
+        <div class="hint" id="render-hint"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- COVERS -->
+  <section id="tab-covers" class="tabpage hidden">
+    <div class="covers-layout">
+      <div class="cover-controls">
+        <h2>Blend two covers with FLUX.3 Klein</h2>
+        <p class="muted">Reference images = the two artists' existing cover art. The model composites a new cover from both references. Takes ~30-60s per candidate.</p>
+        <label>A <select id="cover-a"></select></label>
+        <label>B <select id="cover-b"></select></label>
+        <label>prompt <textarea id="cover-prompt" rows="3">Create a single square album cover artwork that fuses &lt;ref_image_0&gt; and &lt;ref_image_1&gt; into one coherent scene, oil painting texture, no text, no lettering, no watermark</textarea></label>
+        <div class="row">
+          <label>seed <input type="number" id="cover-seed" value="42"></label>
+          <label>steps <select id="cover-steps"><option>8</option><option selected>16</option></select></label>
+          <button id="cover-dice" class="small">&#x1F3B2;</button>
+        </div>
+        <button id="cover-btn" class="primary">Generate cover</button>
+        <div class="hint" id="cover-hint"></div>
+      </div>
+      <div class="cover-results">
+        <div class="cover-results-head">
+          <h3>Generated</h3>
+          <div class="seg" id="cover-seg">
+            <button class="active" data-f="all">All</button>
+            <button data-f="blend">Blends</button>
+            <button data-f="mashup">Track covers</button>
+          </div>
+        </div>
+        <div id="cover-grid" class="cover-grid"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- QUEUE -->
+  <section id="tab-queue" class="tabpage hidden">
+    <div class="toolbar">
+      <span class="muted">One render at a time per backend (both GPUs are single-slot). Long renders are normal: a 3-minute song takes ~5-9 min.</span>
+      <span class="muted small">auto-refreshes</span>
+    </div>
+    <div id="job-list" class="job-list"></div>
+  </section>
+
+  <!-- LIBRARY -->
+  <section id="tab-library" class="tabpage hidden">
+    <div class="library-player">
+      <div class="lp-head">
+        <h2 class="lp-title">In the player <span id="lp-count" class="badge hidden">0</span></h2>
+        <span id="lp-exporting" class="muted small hidden">exporting to the player…</span>
+        <button type="button" class="lp-open small" id="lp-open-player">open player</button>
+      </div>
+      <div id="lp-rows" class="lp-rows"></div>
+      <p id="lp-empty" class="muted">Nothing published yet — add finished tracks from below.</p>
+    </div>
+    <div class="library-list">
+      <div class="toolbar">
+        <input type="search" id="lib-search" placeholder="search finished tracks — title, artist, label...">
+        <span id="lib-count" class="muted"></span>
+      </div>
+      <div id="lib-rows" class="lib-rows"></div>
+    </div>
+  </section>
+
+  <!-- RADIO (the player, inline — same static page /radio/ in an iframe) -->
+  <section id="tab-radio" class="tabpage hidden">
+    <div class="radio-wrap">
+      <iframe id="radio-frame" class="radio-frame" title="AI Fusion Radio" allow="autoplay"></iframe>
+    </div>
+  </section>
+</main>
+
+<div id="modal" class="modal hidden"><div class="modal-box" id="modal-box"></div></div>
+<div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true">
+  <div class="lightbox-inner">
+    <img id="lightbox-img" alt="cover">
+    <div id="lightbox-sources" class="lightbox-sources hidden"></div>
+    <div class="lightbox-actions">
+      <a id="lightbox-dl" download>download png</a>
+      <button id="lightbox-del" class="small danger">delete</button>
+      <button id="lightbox-close" class="small">close</button>
+    </div>
+  </div>
+</div>
+<div id="job-modal" class="lightbox hidden" role="dialog" aria-modal="true">
+  <div class="job-modal-box">
+    <div class="jm-head">
+      <div class="jm-headtext">
+        <div id="jm-title"></div>
+        <div id="jm-sub" class="muted small"></div>
+      </div>
+      <button id="jm-close" class="small">close</button>
+    </div>
+    <div class="jm-body">
+      <div class="jm-left">
+        <div id="jm-cover"></div>
+        <div id="jm-actions" class="jm-actions"></div>
+      </div>
+      <div class="jm-right">
+        <div id="jm-stats" class="jm-stats"></div>
+        <div id="jm-attribution"></div>
+        <div id="jm-caption-wrap"><div class="jm-label">caption</div><div id="jm-caption"></div></div>
+        <div id="jm-lyrics-wrap"><div class="jm-label">lyrics</div><div id="jm-lyrics" class="lyrics-scroll"></div></div>
+      </div>
+    </div>
+  </div>
+</div>
+<!-- add-from-library picker: opened from the Library tab or by the player
+     iframe's manage-mode button (airadio:browseLibrary); the desk owns all
+     mutations, the iframe only posts messages -->
+<div id="lib-picker" class="lightbox hidden" role="dialog" aria-modal="true">
+  <div class="picker-box">
+    <div class="picker-head">
+      <h2>Add from library</h2>
+      <span id="picker-count" class="muted small"></span>
+      <button id="picker-done" class="small primary">done</button>
+    </div>
+    <input type="search" id="picker-search" placeholder="search finished tracks — title, artist, label...">
+    <div id="picker-rows" class="lib-rows"></div>
+  </div>
+</div>
+<div id="toast" class="toast hidden"></div>
+<script src="/app.js"></script>
+</body>
+</html>

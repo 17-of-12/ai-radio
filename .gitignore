@@ -1,0 +1,24 @@
+# fetched/generated art and app state — never commit
+art/
+webapp/data/
+
+# player exports (rewritten by webapp/export_radio.py)
+webapp/radio/tracks/
+webapp/radio/covers/
+webapp/radio/assets/covers/
+webapp/radio/radio-info.json
+webapp/radio/playlist.js
+
+# rendered audio
+*.mp3
+*.wav
+
+# local scratch
+.playwright-mcp/
+tmp/
+*.log
+__pycache__/
+*.pyc
+*.env
+DEPLOY.md
+release/

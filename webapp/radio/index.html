@@ -1,0 +1,122 @@
+<!--
+SPDX-License-Identifier: LicenseRef-MITNC-1.1
+Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+-->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#050915">
+<meta name="robots" content="noindex, nofollow">
+<script>/* embedded in the fusion desk Radio tab (iframe): drop the page chrome via player-info.css */if (window.self !== window.top) document.documentElement.classList.add('embedded');</script>
+<title>AI Fusion Radio · 17 of 12</title>
+<meta name="description" content="Nerdcore made with local AI by 17 of 12. Listen with a real-time audio visualizer.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="AI Fusion Radio · 17 of 12">
+<meta property="og:description" content="Locally generated. Unexpectedly catchy.">
+<meta property="og:image" content="./assets/reactor.jpg">
+<meta property="og:image:alt" content="Cyan and violet particle waves circling a dark metallic sphere.">
+<link rel="icon" href="./assets/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="./assets/style.css">
+<link rel="stylesheet" href="./player-info.css?v=4">
+<link rel="preload" href="./assets/reactor.jpg" as="image">
+<script src="./playlist.js" defer></script>
+<script src="./assets/radio.js" defer></script>
+<script>window.RADIO_DESK = true;</script>
+<script src="./player-info.js?v=4" defer></script>
+<style>
+footer .gh-link{color:var(--cyan);text-decoration:underline;text-underline-offset:3px;font-weight:500}
+footer .gh-link:hover{color:var(--white)}
+</style>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" class="sprites" aria-hidden="true">
+  <symbol id="i-play" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M6 3.85q0-1.8 1.7-.9L21 11.1q1.5.9 0 1.8L7.7 21q-1.7.96-1.7-.9Z"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><g stroke="none" fill="currentColor"><rect x="5" y="3" width="5" height="18" rx="1"/><rect x="14" y="3" width="5" height="18" rx="1"/></g></symbol>
+  <symbol id="i-next" viewBox="0 0 24 24"><path stroke="none" fill="currentColor" d="M3 4q0-1.6 1.5-.7l12 7.8q1.4.9 0 1.8L4.5 20.7Q3 21.6 3 20Z"/><path stroke-width="3" d="M20 4v16"/></symbol>
+  <symbol id="i-prev" viewBox="0 0 24 24"><use href="#i-next" transform="translate(24 0) scale(-1 1)"/></symbol>
+  <symbol id="i-volume" viewBox="0 0 24 24"><path d="M3 8h4l5-5v18l-5-5H3zM16 8q4 4 0 8M19 5q7 7 0 14"/></symbol>
+  <symbol id="i-mute" viewBox="0 0 24 24"><path d="M3 8h4l5-5v18l-5-5H3zM16 9l6 6m0-6-6 6"/></symbol>
+  <symbol id="i-expand" viewBox="0 0 24 24"><path d="M3 9V3h6M15 3h6v6M21 15v6h-6M9 21H3v-6"/></symbol>
+  <symbol id="i-collapse" viewBox="0 0 24 24"><path d="M9 3v6H3M21 9h-6V3M15 21v-6h6M3 15h6v6"/></symbol>
+  <symbol id="i-sound" viewBox="0 0 24 24"><path d="M3 10v4M7.5 6v12M12 2v20M16.5 8v8M21 10v4"/></symbol>
+  <symbol id="i-off" viewBox="0 0 24 24"><path d="M3 11v2M7.5 11v2M12 11v2M16.5 11v2M21 11v2"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M13 3h8v8m0-8L10 14M9 5H4a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-5"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 18V6a2 2 0 0 1 2-2h5l2.5 3H19a2 2 0 0 1 2 2v2M3 19l3-8h16l-3 9H4a1 1 0 0 1-1-1Z"/></symbol>
+</svg>
+<div class="shell">
+  <header>
+    <a class="wordmark" href="/">ai-radio</a>
+    <a class="home" href="/">fusion desk <svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a>
+  </header>
+  <main>
+    <div class="intro">
+      <h1>AI Fusion Radio</h1>
+      <p>Locally generated. Unexpectedly catchy.</p>
+    </div>
+    <div class="deck">
+      <section id="stage" aria-label="Audio visualizer">
+        <div class="scene" id="scene" aria-hidden="true"><div class="poster"></div><canvas id="reactor"></canvas><span class="engraving">17 <i>of</i> 12</span></div>
+        <div id="stage-title"><span id="status">Visualizer</span><strong id="full-title"></strong></div>
+        <div class="stage-tools">
+          <button id="motion" aria-label="Pause animation" title="Pause animation" hidden><svg class="icon"><use href="#i-sound"/></svg></button>
+          <button id="expand" aria-label="Enter fullscreen" title="Enter fullscreen (F)"><svg class="icon"><use href="#i-expand"/></svg></button>
+        </div>
+        <div class="full-controls">
+          <button class="prev" aria-label="Previous track"><svg class="icon"><use href="#i-prev"/></svg></button>
+          <button class="play" aria-label="Play"><svg class="icon"><use href="#i-play"/></svg></button>
+          <button class="next" aria-label="Next track"><svg class="icon"><use href="#i-next"/></svg></button>
+        </div>
+      </section>
+      <section id="queue" aria-labelledby="playlist-heading">
+        <div class="queue-head">
+          <h2 id="playlist-heading">Playlist</h2>
+          <button id="add" aria-label="Add local MP3s" title="Add local MP3s" hidden><svg class="icon"><use href="#i-plus"/></svg></button>
+        </div>
+        <input type="file" id="pick" accept=".mp3,audio/mpeg" multiple hidden>
+        <div id="empty">
+          <div class="disc" aria-hidden="true"><div></div></div>
+          <h3>Tracks coming soon</h3>
+          <p>The station is being produced with local AI — check back after the New Year. In the meantime you can try the player with your own MP3s.</p>
+          <button id="browse"><svg class="icon"><use href="#i-folder"/></svg>Choose MP3s</button>
+          <small>Files stay on this device.</small>
+        </div>
+        <div id="rows" hidden></div>
+        <div id="notice" role="status" hidden></div>
+      </section>
+      <section class="transport" aria-label="Playback">
+        <div class="current" aria-live="polite" aria-atomic="true">
+          <img id="art" src="./assets/reactor.jpg" alt="">
+          <div class="copy"><strong id="song">AI Fusion Radio</strong><span id="byline">17 of 12</span></div>
+        </div>
+        <div class="controls">
+          <button class="prev" aria-label="Previous track" title="Previous track"><svg class="icon"><use href="#i-prev"/></svg></button>
+          <button class="play" aria-label="Play" title="Play"><svg class="icon"><use href="#i-play"/></svg></button>
+          <button class="next" aria-label="Next track" title="Next track"><svg class="icon"><use href="#i-next"/></svg></button>
+        </div>
+        <div class="seek">
+          <time id="elapsed">0:00</time>
+          <input type="range" id="progress" aria-label="Seek" value="0" min="0" max="100" step="0.1" disabled>
+          <time id="duration">0:00</time>
+        </div>
+        <div class="volume">
+          <button id="mute" aria-label="Mute" title="Mute (M)"><svg class="icon"><use href="#i-volume"/></svg></button>
+          <input type="range" id="volume" aria-label="Volume" min="0" max="1" step="0.01" value="0.75">
+        </div>
+      </section>
+    </div>
+    <noscript>Enable JavaScript to use AI Fusion Radio.</noscript>
+  </main>
+  <footer>
+    <div>A 17 of 12 experiment <span>•</span> Made with local AI<br>
+      <a class="gh-link" href="https://github.com/17-of-12/ai-radio" target="_blank" rel="noopener noreferrer">Get it on GitHub</a></div>
+  </footer>
+</div>
+<audio id="audio" preload="metadata" playsinline></audio>
+<div id="drop" hidden>Drop MP3s to add them to the playlist</div>
+<div id="error" role="alert" hidden></div>
+</body>
+</html>

@@ -1,0 +1,288 @@
+/* SPDX-License-Identifier: LicenseRef-MITNC-1.1
+ * Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+ */
+/* player-info.css — track-info overlay + download buttons for the AI Fusion
+   Radio player. Palette and type come from the page's own tokens
+   (assets/style.css :root — dark navy, cyan accent, violet hovers); this
+   file adds nothing to assets/style.css, it only styles its own elements:
+   .info-btn / .dl-btn (row buttons) and the #track-info dialog. */
+
+/* ---- row buttons: sit at the right edge of .row, after button.track ---- */
+
+.info-btn,
+.dl-btn,
+.rm-btn{
+  flex:none;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  width:34px;
+  height:34px;
+  min-width:34px;
+  min-height:34px;
+  padding:0;
+  border:0;
+  margin:0 4px 0 0;
+  border-radius:9px;
+  background:transparent;
+  color:var(--muted,#b6c3de);
+  text-decoration:none;
+  line-height:0;
+  cursor:pointer;
+}
+.ti-ico{
+  display:block;
+  width:18px;
+  height:18px;
+  fill:none;
+  stroke:currentColor;
+  stroke-linecap:round;
+  stroke-linejoin:round;
+  stroke-width:1.9;
+  pointer-events:none;
+}
+@media(hover:hover){
+  .info-btn:enabled:hover,
+  .dl-btn:hover{
+    background-color:#6583dd1a;
+    color:var(--white,#f4f7fc);
+  }
+  .rm-btn:enabled:hover{
+    background-color:#ff7a7a1f;
+    color:#ff7a7a;
+  }
+}
+
+/* ---- embedded in the fusion desk Radio tab (iframe) ----
+   index.html adds html.embedded when window.self !== window.top; the page's
+   own header and footer are the standalone-site chrome and would double up
+   with the desk's own shell. The player itself stays identical. */
+html.embedded header,
+html.embedded footer{display:none}
+
+/* ---- fusion desk manage mode (player-info.js adds html.desk-manage) ----
+   The standalone empty-state panel and the local-MP3 button are this page's
+   own chrome; in the desk the picker modal and the published playlist take
+   their place, so both go. */
+html.desk-manage #empty,
+html.desk-manage #add{display:none !important}
+
+/* the add slot: a dashed row under #rows, matching .row's geometry
+   (11px radius, dashed variant of the row border colour) */
+#desk-add{
+  flex:none;
+  margin:8px 0 0;
+  padding:10px 12px;
+  border:1px dashed var(--line,#243652);
+  border-radius:11px;
+  display:flex;
+  align-items:center;
+  gap:10px;
+}
+#desk-add-btn{
+  padding:8px 14px;
+  border:1px solid var(--line,#243652);
+  border-radius:9px;
+  color:var(--muted,#b6c3de);
+  font-size:.9rem;
+  font-weight:560;
+}
+#desk-add-btn .icon{width:1.05rem;height:1.05rem}
+@media(hover:hover){
+  #desk-add-btn:hover{
+    color:var(--cyan,#20d7e5);
+    border-color:var(--cyan,#20d7e5);
+  }
+}
+#desk-add-empty{
+  margin:0 0 0 auto;
+  color:var(--muted,#b6c3de);
+  font-size:.86rem;
+}
+
+/* ---- info dialog ---- */
+
+#track-info{
+  width:min(600px,calc(100vw - 28px));
+  max-height:min(78svh,820px);
+  overflow:auto;
+  margin:auto;
+  padding:clamp(14px,2.2vw,26px) clamp(14px,2.2vw,28px) clamp(16px,2.2vw,26px);
+  border:1px solid var(--line,#243652);
+  border-radius:var(--radius,16px);
+  background:linear-gradient(160deg,#0a142cf2,#070e1ff8);
+  color:var(--white,#f4f7fc);
+  box-shadow:0 18px 60px #01040dcc;
+  scrollbar-color:#3a4866 transparent;
+  scrollbar-width:thin;
+}
+#track-info::backdrop{
+  background:#020613d9;
+  backdrop-filter:blur(2px);
+}
+.ti-close{
+  position:sticky;
+  top:0;
+  float:right;
+  z-index:1;
+  width:34px;
+  height:34px;
+  min-width:34px;
+  min-height:34px;
+  margin:0 0 6px 8px;
+  border-radius:9px;
+  color:var(--muted,#b6c3de);
+}
+.ti-close:hover{
+  background-color:#6583dd1a;
+  color:var(--white,#f4f7fc);
+}
+.ti-close .ti-ico{width:16px;height:16px;stroke-width:2.1}
+.ti-title{
+  margin:2px 0 .25rem 0;
+  font-size:clamp(1.2rem,1.6vw,1.5rem);
+  font-weight:650;
+  letter-spacing:-.02em;
+  line-height:1.15;
+}
+.ti-artist-line{
+  margin:0 0 12px;
+  color:var(--muted,#b6c3de);
+  font-size:.95rem;
+  font-weight:430;
+}
+.ti-chips{
+  display:flex;
+  flex-wrap:wrap;
+  gap:6px;
+  margin:0 0 4px;
+}
+.ti-chip{
+  padding:3px 10px;
+  border:1px solid #20d7e533;
+  border-radius:999px;
+  background:#20d7e514;
+  color:var(--cyan,#20d7e5);
+  font-size:.8rem;
+  font-variant-numeric:tabular-nums;
+}
+
+/* ---- per-artist attribution blocks ---- */
+
+.ti-artist{
+  margin-top:14px;
+  padding-top:12px;
+  border-top:1px solid var(--line,#243652);
+}
+.ti-artist h4{
+  display:flex;
+  flex-wrap:wrap;
+  align-items:baseline;
+  gap:.6rem;
+  margin:0;
+  font-size:1.02rem;
+  font-weight:600;
+  letter-spacing:-.012em;
+}
+.ti-style{
+  color:var(--muted,#b6c3de);
+  font-size:.82rem;
+  font-weight:430;
+}
+.ti-about{
+  margin:.5rem 0 0;
+  color:#c9d4ec;
+  font-size:.9rem;
+  line-height:1.45;
+}
+.ti-links{
+  display:flex;
+  flex-wrap:wrap;
+  gap:4px 8px;
+  margin-top:8px;
+}
+.ti-link{
+  padding:2px 4px;
+  border-radius:6px;
+  color:var(--cyan,#20d7e5);
+  font-size:.78rem;
+  text-decoration:underline;
+  text-underline-offset:2px;
+}
+.ti-link:hover{
+  color:var(--white,#f4f7fc);
+  background-color:#6583dd1a;
+}
+.ti-members{
+  margin-top:10px;
+  display:grid;
+  gap:10px;
+}
+.ti-member{
+  padding-left:10px;
+  border-left:2px solid #24365288;
+}
+.ti-member h5{
+  margin:0;
+  font-size:.92rem;
+  font-weight:580;
+}
+
+/* ---- lyrics ---- */
+
+.ti-lyrics{
+  margin-top:14px;
+  padding-top:10px;
+  border-top:1px solid var(--line,#243652);
+}
+.ti-lyrics summary{
+  cursor:pointer;
+  color:var(--muted,#b6c3de);
+  font-size:.9rem;
+  font-weight:560;
+}
+.ti-lyrics pre{
+  margin:8px 0 0;
+  font-family:inherit;
+  font-size:.88rem;
+  line-height:1.5;
+  color:#c9d4ec;
+  white-space:pre-wrap;
+  word-wrap:break-word;
+}
+
+/* ---- actions ---- */
+
+.ti-actions{
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:10px 14px;
+  margin-top:16px;
+}
+.ti-dl{
+  display:inline-flex;
+  align-items:center;
+  gap:.55rem;
+  padding:9px 16px;
+  border-radius:10px;
+  background:linear-gradient(135deg,#4a60ff,#5e42ff,#762dff);
+  color:var(--white,#f4f7fc);
+  font-size:.9rem;
+  font-weight:570;
+  box-shadow:0 4px 22px #4d3aff22;
+}
+.ti-dl:hover{filter:brightness(1.16)}
+.ti-dl .ti-ico{width:17px;height:17px}
+.ti-desk{
+  padding:6px 4px;
+  border-radius:6px;
+  color:var(--muted,#b6c3de);
+  font-size:.86rem;
+  text-decoration:underline;
+  text-underline-offset:2px;
+}
+.ti-desk:hover{
+  color:var(--white,#f4f7fc);
+  background-color:#6583dd1a;
+}
