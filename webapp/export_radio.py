@@ -4,8 +4,7 @@
 """Export finished music jobs into the app copy of the radio player.
 
 Reads the job store (<data>/jobs.json) and writes, in <radio-dir>:
-  tracks/NN - Title-With-Dashes.mp3   (2-digit order; same convention as the
-                                       17of12 public page, spaces -> dashes)
+  tracks/NN - Title-With-Dashes.mp3   (2-digit order, spaces -> dashes)
   assets/covers/<job_id>.png          (the job's mashup cover, when it exists)
   playlist.js                         window.FUSION_PLAYLIST = [...]
   radio-info.json                     per-track metadata for the player overlay
