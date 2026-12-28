@@ -1,0 +1,24 @@
+# Reference Radiance config for the ai-radio chat backend
+# (sanitized — placeholders for hardware and paths; see README.md).
+#
+# Put this file where the container mounts it as /models/radiance.yaml
+# (radiance-qwen4.service mounts /srv/models/rad as /models).
+server:
+  log: info
+  host: 0.0.0.0        # listens on all interfaces — firewall or bind to your LAN address
+  port: 8081
+  kernels: libr4d,libavx,libref   # hardware-specific: kernel set for the reference AMD GPU
+  download-dir: /models/hf        # container-side cache dir (read-only mount in the unit)
+
+models:
+  qwen4-35b-a3b:
+    # placeholder: your quantised Qwen4-35B-A3B .rad container, container-side path
+    # (e.g. rkcth/Qwen4-35B-A3B-Radiance-IQ4R-v4 from Hugging Face)
+    model: /models/qwen4-35b-a3b-iq4r-v4-df2.rad
+    tp: 1                        # tensor parallelism — 1 for a single GPU
+    kv-cache-dtype: i8           # hardware-specific: int8 KV cache (memory saver)
+    num-speculative-tokens: 3    # hardware-specific: speculative decoding draft length
+    draft-window: adaptive
+    checkpoint-slots: 32         # hardware-specific: memory/throughput trade-off
+    max-model-len: 233000        # lower if your GPU memory is tight
+    max-num-seqs: 4              # concurrent requests; the desk's calls are short

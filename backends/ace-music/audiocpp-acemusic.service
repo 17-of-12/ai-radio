@@ -1,0 +1,14 @@
+[Unit]
+Description=ACE Music V1 Flash (audio.cpp audiocpp_server) for ai-radio
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Adjust the install prefix if you put audio.cpp somewhere else than /opt/audio.cpp.
+WorkingDirectory=/opt/audio.cpp
+ExecStart=/opt/audio.cpp/audiocpp_server --config /opt/audio.cpp/server.json
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

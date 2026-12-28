@@ -1,118 +1,124 @@
 # ai-radio
 
-[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
+We asked a local music model to leave room between rap lines for a banjo and an accordion
+to answer. To hear how that went, play **I Am The Engine** (track 4) on
+[17 of 12 Radio](https://17of12.tech/radio/).
 
-**Imagine if two of your favorite bands wrote a song together. This is that song — and the cover.**
+**ai-radio** is the web app we built to make songs like that on our own hardware. Pick two artists
+and choose who leads. The app uses their catalog entries to draft a description of how they might
+sound together. You can edit every word before sending it to the music model along with your
+lyrics. The app doesn't sample the artists' recordings.
 
-ai-radio is a small, self-hosted music toy. Pick two bands and it writes a brand-new song in their
-combined style: it drafts the arrangement, writes the lyrics, gets a music model to perform it, and
-has an image model blend both bands' album art into a new cover. The result shows up in a queue and
-then in a radio player, where you can listen to it, read the lyrics, find out who it was made from,
-and take the MP3 home.
+[![The Radio player with the visualizer, playlist and track details open](docs/radio.png)](https://17of12.tech/radio/)
 
-No accounts, no cloud, no service behind a login. It is one Python process and a web page, running
-on a machine you own — with a GPU somewhere in the picture when you want the fun part.
+Our station runs a slightly modified version of the player.
+[See the editor and player that ship with ai-radio.](https://17-of-12.github.io/ai-radio/)
 
-![The Radio tab](docs/radio.png)
+## Try the same pairing
 
-## A song from two bands
-
-1. **Pick two artists** on the Fusion tab — from the catalog, or from the pairings the app suggests
-   (compatible pairs, contrasting pairs, or just any two you like).
-2. The desk turns their two styles into a **caption**: one paragraph describing the sound of the
-   meeting, and which side leads.
-3. **Lyrics** come from a local chat model, section-tagged so voices take turns — something like
-   `[Verse 1 - Lead Male Rap, Snare and Synth]` … `[Chorus - Female Lead with Shouts, Synth]`.
-   Leave the lyrics empty and the track comes out instrumental.
-4. The caption goes to a **text-to-music model** (ACE Music V1 Flash) and the song comes back.
-5. Meanwhile an **image model** (FLUX.3 Image Klein, in ComfyUI) blends the two artists' cover art
-   into the cover.
-6. The finished track lands in the **Queue**. Add it to the player from the Library, and it shows up
-   in the **Radio** with its lyrics, its caption, and the bands it was made from.
-
-![The Fusion tab](docs/fusion.png)
-
-## The bands in the box
-
-The catalog ships with 22 artists, a nerdcore-and-steampunk crowd: The Stupendium, Abney Park,
-Steam Powered Giraffe, Professor Elemental, The Cog is Dead, Dr. Steel, Schaffer The Darklord,
-Death*Star, Dr. Awkward, Dual Core, Frenchy and the Punk, The Clockwork Dolls, Vernian Process,
-Flobots, and more.
-
-Every artist carries a short style description, a trait list (instruments, voice, mood, mix), a few
-reference tracks, their own cover art, and links for finding the real band — homepage, Wikipedia,
-Bandcamp, YouTube and so on. Those links travel with the music: on the artist page, in the radio's
-track info, and inside the MP3's own tags.
-
-Adding a band is a button in the Roster. It looks the band up on MusicBrainz, pulls their art,
-and asks the local model to write one of those style descriptions.
-
-## The radio player
-
-The Radio tab is a three.js player: a reactor visualizer, the playlist, the transport. Each row has
-an ⓘ that opens everything about the track — the bands, their links and a few lines about each, the
-caption, the seed, the lyrics — and a ⬇ that downloads the MP3. At the bottom of the playlist there
-is an "add from library" slot, so the player can browse your finished tracks right there.
-
-Behind all of it is just a folder of plain files: the player is a static page and the MP3s that the
-Library exported into it.
-
-## Hearing it before you install it
-
-The [17 of 12 radio page](https://17of12.tech/radio/) runs this same player with seven tracks the
-desk made.
-
-## Running it
-
-Requirements: Python 3.9+ (standard library only — no pip installs) and ffmpeg for MP3 encoding.
+**Python 3.9+** and its standard library are enough to try the editor and player. To turn a
+prompt into audio, you'll [connect a music model](#make-a-track).
 
 ```sh
+git clone https://github.com/17-of-12/ai-radio.git
+cd ai-radio
 python3 webapp/server.py
-# open http://127.0.0.1:8310
 ```
 
-That is the whole app. With no model services configured, the catalog, the roster, the radio player
-and downloads all work; only the generative parts — music, covers, lyrics — need models.
+Open <http://127.0.0.1:8310>. You can skip the **Roster** setup for now.
 
-On first run the Roster offers a setup step that fetches cover art and the band links from the open
-web. No GPU needed for that — just an internet connection.
+1. Go to **Fusion** and choose **Free pick**.
+2. Put **The Stupendium** in A and **The Cog is Dead** in B. Click **Load pair**.
+3. Read the **Caption**. That's the prompt for the music model. With **A leads**, it puts
+   the rapper up front over a snare, synth and bass.
+4. Click **B leads**. Now the banjo and accordion carry the melody. Pick the version you like
+   and edit the caption in plain English.
 
-### Hooking up the models
+The [catalog](fusion/artists.jsonl) has 22 entries, mostly nerdcore and steampunk. **Compatible**
+suggests artists with similar sounds. **Contrast** pairs The Stupendium with Steam Powered
+Giraffe. You can hear that pairing on track 3, **Ghosts Inside the Machine**.
 
-Three optional HTTP services do the generative part:
+Your playlist starts empty. To try the player right away, open it in
+[local mode](http://127.0.0.1:8310/radio/?local) and choose a few MP3s from your device.
 
-| what | env var | the model |
+<details>
+<summary>See the Fusion screen with a larger catalog</summary>
+
+![The Fusion tab with Johnny Hollow and Unwoman selected, an editable caption, lyrics and render controls](docs/fusion.png)
+
+</details>
+
+## Make a track
+
+We use **ACE Music V1 Flash** for audio. It works without a chat or image model. You'll need
+to supply the weights and run a compatible HTTP server on this machine or another one on your
+network. Install `ffmpeg` for MP3 export.
+
+Check the [music API contract](BACKENDS.md#the-contract) before you set up the server.
+The app calls `POST /v1/tasks/run` and expects a base64-encoded WAV in the JSON response.
+
+Server configs, model download scripts, service files and a verify script for the audio, image and chat services are in [backends/](backends/README.md). To try the whole flow without a GPU, run the stub servers (`python3 backends/stubs/serve.py`) and start the app with the three URLs it prints.
+
+Once the service is running, stop the app with Ctrl+C. Restart it with `MUSIC_API` set to
+your server's base URL. Replace `http://music-box:8000` with yours.
+
+```sh
+MUSIC_API=http://music-box:8000 python3 webapp/server.py
+```
+
+Back in **Fusion**, load your pair and give the rapper a few lines of your own. Leave the lyrics
+blank for an instrumental. Select **15s**, click **Render**, and follow the job in **Queue**.
+A full 3:20 track takes 5–9 minutes on our setup.
+
+ACE Music sings what's on the page. If you want the chorus three times, write it out three times.
+
+### Optional models
+
+**Lyrics and titles.** Set `LLM_API` to the base URL of an OpenAI-compatible chat server and
+`LLM_MODEL` to the model name. This also enables **+ add band** in **Roster**. Without a chat
+model, **write lyrics** uses a simple template.
+
+**Cover art.** Set `IMAGE_API` to a ComfyUI server running the FLUX.3 Image Klein workflow.
+Click **start** in **Roster** to fetch artist links and artwork from MusicBrainz, the Cover Art
+Archive and iTunes. Once both artists have artwork, the image model can combine the two covers
+while the song renders.
+
+[BACKENDS.md](BACKENDS.md) lists the model files, request formats and ComfyUI workflow, along
+with ways to test without a GPU. If you're using a coding assistant, point it at [AGENTS.md](AGENTS.md).
+
+## Share your station
+
+In **Library**, click **add to player** on a finished track, then open **Radio**. Listeners can
+read the lyrics, follow links to the artists who inspired the track, and download the MP3 with
+its tags and any cover art.
+
+To put the station on a website, copy the contents of [`webapp/radio/`](webapp/radio/) to
+your static host once the export finishes. That's the whole player, including the Three.js
+visualizer, playlist and music. The Python app and model servers can stay on your network.
+The captions and lyrics go into both `radio-info.json` and the MP3 tags, so check them before
+publishing.
+
+<details>
+<summary>Server settings and file locations</summary>
+
+Set these environment variables before starting `webapp/server.py`. All three service URLs
+default to empty. The default `LLM_MODEL` is `qwen4-35b-a3b`.
+
+| Variable | Default | Purpose |
 | --- | --- | --- |
-| the song | `MUSIC_API` | ACE Music V1 Flash |
-| the cover art | `IMAGE_API` | FLUX.3 Image Klein, behind a ComfyUI-compatible API |
-| the lyrics, titles and captions | `LLM_API` + `LLM_MODEL` | any OpenAI-compatible chat model (vision is a bonus) |
+| `RADIO_HOST` | `127.0.0.1` | Listen on this machine only by default. |
+| `PORT` | `8310` | Web app port. |
+| `RADIO_PASSWORD_FILE` | Unset | Read the app password from a file. |
+| `RADIO_PASSWORD` | Unset | Set the password directly. Takes precedence over the file. |
+| `RADIO_PUBLIC` | `1` | Serve `/radio/` without a login, even when the app has a password. Set to `0` to apply the same login to the player. |
+| `DATA_DIR` | `webapp/data` | Jobs, audio, covers and playlist order. |
+| `CATALOG_DIR` | Repository root | Parent directory of `fusion/` and `art/`. |
+| `ARCHIVE_DIR` | `~/.local/share/ai-radio/library` | Backup copies of tracks, kept even after you delete a job. |
+| `RADIO_DIR` | `webapp/radio` | Player files and exported tracks. |
 
-Point the env vars at those services and the desk picks them up. `MUSIC_API`, `IMAGE_API` and
-`LLM_API` are empty by default, and the app tells you so rather than guessing. The exact contracts,
-the ComfyUI graph, the model files and stub recipes for testing without a GPU are in
-[BACKENDS.md](BACKENDS.md).
-
-If you would rather an AI assistant do the wiring, hand it [AGENTS.md](AGENTS.md) — it explains
-what to ask you before installing anything, and how to verify each service afterwards.
-
-A rough sense of the scale: a 3:20 song renders in about 5 to 9 minutes on one GPU, and a cover
-takes about a minute.
-
-### Settings that matter
-
-| env var | default | what it does |
-| --- | --- | --- |
-| `PORT` | `8310` | where the app listens |
-| `RADIO_HOST` | `127.0.0.1` | bind address — loopback by default |
-| `RADIO_PASSWORD_FILE` | — | path to a secret file holding the password (or `RADIO_PASSWORD` in the environment) |
-| `DATA_DIR` | `webapp/data` | jobs, rendered audio, covers, the player playlist |
-| `CATALOG_DIR` | the repo | the artist catalog and art |
-
-See [BACKENDS.md](BACKENDS.md) for the rest.
+</details>
 
 ## License
 
-[MITNC-1.1](LICENSE) — the MIT license plus a No-Capture clause. Third-party components are listed
-in [NOTICE.md](NOTICE.md). The bands' album art is not redistributed: it is fetched from MusicBrainz
-and iTunes on your machine on first run. The listening profile the catalog was drawn from is not
-part of this repository.
+ai-radio is source-available under [MIT + No Capture 1.1](LICENSE). See [NOTICE.md](NOTICE.md)
+for third-party licenses and artwork sources.

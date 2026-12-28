@@ -8,7 +8,9 @@ catalog: `webapp/` (desk, scripts, static SPA, the vendored player +
 player-info + test harness, and the pristine default
 `webapp/radio/playlist.js`), `fusion/` with ONLY the release-subset files
 (`artists.jsonl`, `tracks.jsonl`, `pairings.jsonl`, `artist_meta.jsonl` and
-their `.csv` mirrors — produced by `webapp/build_release.py`), plus
+their `.csv` mirrors — produced by `webapp/build_release.py`), `backends/`
+(configs, scripts, docs: reference service configs, model download scripts,
+systemd units, the no-GPU stub servers and the verify/smoke scripts), plus
 `README.md`, `AGENTS.md`, `BACKENDS.md`, `NOTICE.md`, `TODO.md`, `LICENSE`,
 the screenshots in `docs/`, the landing page in `site/`, and a release `.gitignore`.
 
