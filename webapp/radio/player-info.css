@@ -5,7 +5,8 @@
    Radio player. Palette and type come from the page's own tokens
    (assets/style.css :root — dark navy, cyan accent, violet hovers); this
    file adds nothing to assets/style.css, it only styles its own elements:
-   .info-btn / .dl-btn (row buttons) and the #track-info dialog. */
+   .info-btn / .dl-btn (row buttons), the manage-mode .drag-btn grip and its
+   drop feedback, and the #track-info dialog. */
 
 /* ---- row buttons: sit at the right edge of .row, after button.track ---- */
 
@@ -52,6 +53,46 @@
     color:#ff7a7a;
   }
 }
+
+/* ---- the manage-mode drag grip (player-info.js, desk Radio tab only) ----
+   Slimmer than the other row buttons so five of them still fit a row. */
+.drag-btn{
+  flex:none;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  width:26px;
+  height:34px;
+  min-width:26px;
+  min-height:34px;
+  padding:0;
+  border:0;
+  margin:0 2px 0 0;
+  border-radius:9px;
+  background:transparent;
+  color:var(--muted,#b6c3de);
+  line-height:0;
+  cursor:grab;
+}
+.drag-btn:active{cursor:grabbing}
+.drag-btn .ti-ico{
+  width:15px;
+  height:15px;
+  fill:currentColor;
+  stroke:none;
+}
+@media(hover:hover){
+  .drag-btn:hover{
+    background-color:#6583dd1a;
+    color:var(--white,#f4f7fc);
+  }
+}
+
+/* drop feedback while dragging: the dragged row dims, the row under the
+   pointer gets a cyan edge on the side the drop would land on */
+.row.dragging{opacity:.45}
+.row.drop-before{box-shadow:inset 0 2px 0 0 var(--cyan,#20d7e5)}
+.row.drop-after{box-shadow:inset 0 -2px 0 0 var(--cyan,#20d7e5)}
 
 /* ---- embedded in the fusion desk Radio tab (iframe) ----
    index.html adds html.embedded when window.self !== window.top; the page's
