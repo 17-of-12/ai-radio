@@ -31,7 +31,12 @@ current data):
   - export (pure function): export() writes the tracks, playlist.js and
     radio-info.json per the documented formats, keeps the player's src
     normalisation rule (decodeURIComponent, drop leading './'), and never
-    writes private job fields
+    writes private job fields; exporting ids against a missing/empty
+    jobs.json raises instead of emptying the station, and the tracks/.keep
+    empty-state marker follows the playlist
+  - static surfaces: /radio-inline.css serves as text/css with noindex,
+    every local asset the desk page references resolves, and the generated
+    CSS is in sync with the player CSS (scope_player_css.py --check)
   - HEAD: do_HEAD mirrors do_GET — same status and headers, no body
     (the 2026-12-28 fix for http.server's 501-on-HEAD)
   - public surfaces: / (login page) and /radio/ serve without a cookie
@@ -41,6 +46,7 @@ Python 3.9 stdlib only.
 import base64
 import json
 import os
+import subprocess
 import sys
 import time
 import unittest
@@ -283,6 +289,47 @@ class DeskTests(unittest.TestCase):
                          ['20260101-120000-abcdef - Synthetic-Song.mp3',
                           '20260101-120001-00ff99 - The-Cog-is-Dead-\u00d7-The-Stupendium.mp3'])
 
+        # safety: ids against a missing or empty job store must fail loudly
+        # BEFORE touching anything — never the silent 'skipped + emptied'
+        # station
+        def tree_state(root):
+            state = {}
+            for dirpath, _, files in os.walk(root):
+                for fn in files:
+                    p = os.path.join(dirpath, fn)
+                    with open(p, 'rb') as f:
+                        state[os.path.relpath(p, root)] = f.read()
+            return state
+
+        before = tree_state(exp_radio)
+        nojobs = os.path.join(SCRATCH, 'exp-nojobs-data')
+        os.makedirs(os.path.join(nojobs, 'audio'), exist_ok=True)
+        with self.assertRaises(export_radio.ExportError) as cm:
+            export_radio.export([jid1], nojobs, REPO, exp_radio)
+        self.assertIn('refusing to export', str(cm.exception))
+        self.assertEqual(tree_state(exp_radio), before,
+                         'failed export modified the radio dir')
+        emptyjobs = os.path.join(SCRATCH, 'exp-emptyjobs-data')
+        os.makedirs(emptyjobs, exist_ok=True)
+        with open(os.path.join(emptyjobs, 'jobs.json'), 'w', encoding='utf-8') as f:
+            f.write('{}')
+        with self.assertRaises(export_radio.ExportError):
+            export_radio.export([jid1], emptyjobs, REPO, exp_radio)
+        self.assertEqual(tree_state(exp_radio), before,
+                         'empty-jobs export modified the radio dir')
+
+        # .keep lifecycle: gone once tracks exist (and a stale marker is
+        # removed on the next export), recreated by an empty export
+        self.assertFalse(os.path.exists(os.path.join(exp_radio, 'tracks', '.keep')))
+        with open(os.path.join(exp_radio, 'tracks', '.keep'), 'w', encoding='utf-8') as f:
+            f.write('')
+        export_radio.export([jid1, jid2], exp_data, REPO, exp_radio)
+        self.assertFalse(os.path.exists(os.path.join(exp_radio, 'tracks', '.keep')),
+                         'stale .keep marker lingered after tracks returned')
+        export_radio.export([], exp_data, REPO, exp_radio)
+        self.assertTrue(os.path.isfile(os.path.join(exp_radio, 'tracks', '.keep')),
+                        'empty export did not recreate the .keep marker')
+
     def test_07_head_mirrors_get(self):
         st, hd, body = request('HEAD', '/api/catalog')
         self.assertEqual(st, 401, 'unauthenticated HEAD must 401 like GET')
@@ -316,6 +363,35 @@ class DeskTests(unittest.TestCase):
         st, hd, body = request('GET', '/robots.txt')
         self.assertEqual(st, 200)
         self.assertIn(b'Disallow: /', body)
+
+    def test_09_static_contract(self):
+        st, hd, body = request('GET', '/radio-inline.css')
+        self.assertEqual(st, 200, 'the desk page stylesheet must be public')
+        self.assertTrue(hd.get('Content-Type', '').startswith('text/css'),
+                        f'radio-inline.css Content-Type: {hd.get("Content-Type")!r}')
+        self.assertIn('noindex', hd.get('X-Robots-Tag', ''),
+                      'static surface is missing the noindex robots header')
+
+    def test_10_desk_page_assets(self):
+        # every local asset the desk page (and the inline player scripts
+        # behind it) reference must resolve unauthenticated
+        assets = ['/style.css', '/app.js', '/radio-inline.css',
+                  '/radio/playlist.js', '/radio/assets/radio.js',
+                  '/radio/player-info.js?v=8', '/radio/assets/style.css',
+                  '/radio/assets/geist.woff2', '/radio/assets/reactor.jpg']
+        for path in assets:
+            st, _, body = request('GET', path)
+            self.assertEqual(st, 200, f'desk asset {path} returned HTTP {st}')
+            self.assertTrue(body, f'desk asset {path} is empty')
+
+    def test_11_css_freshness(self):
+        # static/radio-inline.css must match the current player CSS sources
+        proc = subprocess.run(
+            [sys.executable, os.path.join(REPO, 'webapp', 'scope_player_css.py'), '--check'],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        self.assertEqual(proc.returncode, 0,
+                         'scope_player_css.py --check failed: %s'
+                         % proc.stdout.decode('utf-8', 'replace'))
 
 
 if __name__ == '__main__':

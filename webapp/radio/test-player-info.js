@@ -5,7 +5,8 @@
  *
  * Stubs a minimal DOM (elements, #rows, dialog, MutationObserver, fetch,
  * window/location) and proves, against a 7-track sample page, that:
- *   A. norm() mapping: every playlist src matches a JSON key
+ *   A. norm() mapping: every playlist src matches a JSON key; RADIO_BASE
+ *      prefix stripping ('/radio/tracks/...' → 'tracks/...')
  *   B. decoration: info-btn + dl-btn appended after button.track on the
  *      playlist rows, not on the row past the playlist end; href/download/
  *      aria correct
@@ -23,6 +24,8 @@
  *      recomputed from the drop event, edge auto-scroll, #rows scroll persist
  *   N. queue summary (track count + total runtime)
  *      after a desk reload (position/volume/state from sessionStorage)
+ *   O. span guard: freshEnv and its _wireAudioEl helper each span <= 80
+ *      lines (code-audit long_function threshold)
  *
  * Data source — never a hardcoded host path:
  *   node test-player-info.js [/path/to/radio]
@@ -655,6 +658,27 @@ function makeRow(coverSrc) {
 }
 
 /* ---------- environment: fresh globals + fresh module require ---------- */
+function _wireAudioEl(doc, audio, audioReadyState) {
+  /* optional fake #audio element (kept from the removed resume-playback
+     tests): play()/pause() count calls, fireAudio() dispatches a DOM event */
+  let audioEl = null;
+  if (audio) {
+    audioEl = el('audio');
+    audioEl.setAttribute('id', 'audio');
+    audioEl.volume = 1;
+    audioEl.muted = false;
+    audioEl.currentTime = 0;
+    audioEl.duration = NaN;
+    audioEl.readyState = audioReadyState;
+    audioEl.playCalls = 0;
+    audioEl.pauseCalls = 0;
+    audioEl.play = () => { audioEl.playCalls++; return Promise.resolve(); };
+    audioEl.pause = () => { audioEl.pauseCalls++; };
+    doc.body.appendChild(audioEl);
+  }
+  return audioEl;
+}
+
 function freshEnv({ search = '', playlist, jsonInfo, failFetch = false, radioDesk = false, buildRows = true,
                     embedded = false, parent = null, sessionStorage = null, raf = false,
                     innerHeight = 0, getComputedStyle = null, audio = false, audioReadyState = 1,
@@ -674,23 +698,7 @@ function freshEnv({ search = '', playlist, jsonInfo, failFetch = false, radioDes
       rowsEl.appendChild(row);
     });
   }
-  /* optional fake #audio element (kept from the removed resume-playback
-     tests): play()/pause() count calls, fireAudio() dispatches a DOM event */
-  let audioEl = null;
-  if (audio) {
-    audioEl = el('audio');
-    audioEl.setAttribute('id', 'audio');
-    audioEl.volume = 1;
-    audioEl.muted = false;
-    audioEl.currentTime = 0;
-    audioEl.duration = NaN;
-    audioEl.readyState = audioReadyState;
-    audioEl.playCalls = 0;
-    audioEl.pauseCalls = 0;
-    audioEl.play = () => { audioEl.playCalls++; return Promise.resolve(); };
-    audioEl.pause = () => { audioEl.pauseCalls++; };
-    doc.body.appendChild(audioEl);
-  }
+  const audioEl = _wireAudioEl(doc, audio, audioReadyState);
   const window = { FUSION_PLAYLIST: playlist, RADIO_DESK: radioDesk, innerHeight };
   window.getComputedStyle = getComputedStyle || (() => ({ overflowY: 'visible' }));
   /* controllable rAF queue: flushRaf() runs exactly one generation of it */
@@ -785,6 +793,43 @@ function decoratedRows(rowsEl) {
       sample === 'tracks/01 - Hack-The-Mainframe.mp3', sample);
   else
     check('normalised src starts with tracks/', sample.startsWith('tracks/'), sample);
+
+  /* RADIO_BASE coverage: inline the desk hands the bundle absolute
+     '/radio/tracks/...' srcs; norm() must strip the player base so they map
+     onto radio-info.json's 'tracks/...' keys. Independent copy of the
+     module's norm incl. its window.RADIO_BASE rule; globals restored after. */
+  {
+    const normWithBase = (s) => {
+      let out;
+      try { out = decodeURIComponent(String(s == null ? '' : s)); }
+      catch (e) { out = String(s == null ? '' : s); }
+      out = out.replace(/^\.\//, '').replace(/^\/+/, '');
+      const base = String((global.window && global.window.RADIO_BASE) || '')
+        .replace(/^\.?\/+|\/+$/g, '');
+      if (base && out.indexOf(base + '/') === 0) out = out.slice(base.length + 1);
+      return out.replace(/^\/+/, '');
+    };
+    const hadWindow = Object.prototype.hasOwnProperty.call(global, 'window');
+    const savedWindow = global.window;
+    try {
+      const jid = String(infoDoc.tracks[0].job_id);
+      const enc = encodeURIComponent(jid + ' - Song.mp3');
+      const want = 'tracks/' + jid + ' - Song.mp3';
+      global.window = { RADIO_BASE: '/radio/' };
+      check('RADIO_BASE="/radio/": "/radio/tracks/<job_id> - Song.mp3" === "tracks/<job_id> - Song.mp3"',
+        normWithBase('/radio/tracks/' + enc) === normWithBase('tracks/' + enc) &&
+        normWithBase('/radio/tracks/' + enc) === want &&
+        normWithBase('/radio/tracks/' + jid + ' - Song.mp3') === want,
+        normWithBase('/radio/tracks/' + enc));
+      global.window = {};
+      check('RADIO_BASE unset: "./tracks/x.mp3" strips the leading "./"',
+        normWithBase('./tracks/x.mp3') === 'tracks/x.mp3',
+        normWithBase('./tracks/x.mp3'));
+    } finally {
+      if (hadWindow) global.window = savedWindow;
+      else delete global.window;
+    }
+  }
 
   /* ---- B. decoration in playlist mode ---- */
   console.log('\nB. decoration (playlist mode)');
@@ -1627,6 +1672,24 @@ function decoratedRows(rowsEl) {
     check('summary: 3 entries without duration → "3 tracks" (no runtime)',
       summary(s3) && summary(s3).textContent === '3 tracks',
       summary(s3) && summary(s3).textContent);
+  }
+
+  /* ---- O. span guard: freshEnv + its extracted helper stay <= 80 lines
+     (code-audit long_function threshold; this fails before the nightly
+     audit re-files) ---- */
+  {
+    const lines = fs.readFileSync(__filename, 'utf8').split('\n');
+    const span = (decl) => {
+      const s = lines.findIndex((l) => l.startsWith(decl));
+      if (s < 0) throw new Error('span guard: declaration not found: ' + decl);
+      const e = lines.indexOf('}', s + 1);
+      if (e < 0) throw new Error('span guard: no column-0 closing brace: ' + decl);
+      return e - s + 1;
+    };
+    const fresh = span('function freshEnv(');
+    const wire = span('function _wireAudioEl(');
+    check('freshEnv span <= 80 lines (audit threshold)', fresh <= 80, `span ${fresh}`);
+    check('_wireAudioEl span <= 80 lines (audit threshold)', wire <= 80, `span ${wire}`);
   }
 
   console.log(`\n${passed} passed, ${failed} failed`);

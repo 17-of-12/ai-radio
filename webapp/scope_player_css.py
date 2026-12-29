@@ -9,6 +9,9 @@ asset URLs are made absolute, and a few desk-container overrides are appended.
 Rerun after any change to the player CSS:
 
     python3 webapp/scope_player_css.py
+
+With --check, verify instead of write: exit 0 when the generated CSS matches
+the on-disk file, exit 1 when it differs (the file is never rewritten).
 """
 
 import os
@@ -29,11 +32,28 @@ OVERRIDES = """
 #radio-root{overflow:hidden;min-height:0}
 #radio-root .shell{min-height:0;height:100%;width:100%;max-width:none;padding:clamp(8px,.8vw,14px);justify-content:center;box-sizing:border-box}
 #radio-root .deck{flex:1 1 auto;height:100%;min-height:0;max-height:100%;grid-template-rows:minmax(0,1fr) auto}
-#radio-root #stage{height:100%;min-height:0;aspect-ratio:auto}
+#radio-root #stage:not(.expanded){height:100%;min-height:0;aspect-ratio:auto;align-self:stretch}
 #radio-root #queue{min-height:0;max-height:100%}
 #radio-root #rows{max-height:none}
 #radio-root #browse{display:none}
+#radio-root #empty{display:none}
+#radio-root .queue-head{gap:8px}
+@media(max-width:900px){
+  #radio-root{overflow-y:auto}
+  #radio-root .shell{height:auto;min-height:100%}
+  #radio-root .deck{height:auto;max-height:none;grid-template-rows:none}
+  #radio-root #stage:not(.expanded){height:auto;aspect-ratio:1.85;min-height:0}
+  #radio-root #rows{max-height:435px}
+  #radio-root #queue{max-height:none}
+}
+@media(max-width:640px){
+  #radio-root #stage:not(.expanded){aspect-ratio:1.68}
+}
 """
+
+# Keyframe names are document-global; rename the player's to avoid collisions
+# with desk CSS. Only the @keyframes prelude and animation references change.
+KEYFRAME_RENAMES = {'bands': 'radio-inline-bands'}
 
 URL_REWRITES = (
     ('geist.woff2', '/radio/assets/geist.woff2'),
@@ -95,7 +115,10 @@ def scope_selector(sel):
         return sel
     if sel.startswith(':root'):
         return '#radio-root' + sel[len(':root'):]
-    for prefix, replacement in (('body.full', '#radio-root.full'),
+    for prefix, replacement in (('html.desk-manage', '#radio-root.desk-manage'),
+                                ('html.embedded', '#radio-root.embedded'),
+                                ('html', '#radio-root'),
+                                ('body.full', '#radio-root.full'),
                                 ('body', '#radio-root'),
                                 ('.playing', '#radio-root.playing')):
         if sel.startswith(prefix):
@@ -223,11 +246,42 @@ def build():
     parts.append('\n\n/* ---- player-info.css (scoped) ---- */\n')
     parts.append(scope_css(info).rstrip())
     parts.append('\n' + OVERRIDES)
-    return ''.join(parts)
+    css = ''.join(parts)
+    return rename_keyframes(css)
 
 
-def main():
+def rename_keyframes(css):
+    """Rename player keyframes that could collide with desk CSS."""
+    for old, new in KEYFRAME_RENAMES.items():
+        css = re.sub(r'(@keyframes\s+)' + old + r'\b', r'\g<1>' + new, css)
+        css = re.sub(r'(animation(?:-name)?\s*:\s*)' + old + r'(?=[\s,])',
+                     r'\g<1>' + new, css)
+    return css
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    check = '--check' in argv
     out = build()
+    if re.search(r'#radio-root\s+html\b', out):
+        raise SystemExit(
+            'scope_player_css.py: generated CSS contains an unreachable '
+            '"#radio-root html ..." selector (a document-root selector was '
+            'descendant-scoped instead of re-rooted). Fix scope_selector() '
+            'before regenerating.')
+    if check:
+        current = None
+        try:
+            with open(OUT, encoding='utf-8') as fh:
+                current = fh.read()
+        except OSError:
+            pass
+        if current == out:
+            print('radio-inline.css up to date')
+            return 0
+        print('%s is stale (or missing) — rerun without --check to regenerate '
+              'it after player CSS changes.' % os.path.relpath(OUT, os.path.dirname(HERE)))
+        return 1
     with open(OUT, 'w', encoding='utf-8') as fh:
         fh.write(out)
     print('%s: %d bytes (style.css %d, player-info.css %d)' % (

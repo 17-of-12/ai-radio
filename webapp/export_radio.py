@@ -20,6 +20,9 @@ page never sees a playlist entry whose files are missing. Every export
 re-copies all tracks and removes stale files (only the exporter's own
 job-id-named and legacy order-prefixed "NN - *.mp3" track patterns and
 job-id-named covers are ever deleted; nothing else in the tree is touched).
+The tracks/.keep empty-state marker is written only while the playlist is
+empty and removed as soon as tracks return. Exporting ids against a missing
+or empty jobs.json fails loudly instead of silently emptying the station.
 
 radio-info.json deliberately EXCLUDES private job fields: only src, job_id,
 title, lead, duration_sec, seed, steps, caption, lyrics and artists are
@@ -126,6 +129,10 @@ def export(job_ids, data_dir: str, catalog_dir: str, radio_dir: str) -> dict:
     jobs = _load_jobs(data_dir)
 
     # ---- validate first: fail loudly before touching anything
+    if job_ids and not jobs:
+        raise ExportError(
+            f'{data_dir}/jobs.json is missing or empty — refusing to '
+            f'export {len(job_ids)} tracks')
     selected = []
     for jid in job_ids:
         job = jobs.get(jid)
@@ -210,8 +217,12 @@ def export(job_ids, data_dir: str, catalog_dir: str, radio_dir: str) -> dict:
         stem, ext = os.path.splitext(fn)
         if ext == '.png' and JOB_ID_RE.match(stem) and stem not in keep_covers:
             os.remove(os.path.join(covers_dir, fn))
-    if not current_files:
-        _atomic_write(os.path.join(tracks_dir, '.keep'), '')  # keep the empty state
+    keep_path = os.path.join(tracks_dir, '.keep')
+    if current_files:
+        if os.path.isfile(keep_path):
+            os.remove(keep_path)  # the empty-state marker must not linger
+    else:
+        _atomic_write(keep_path, '')  # keep the empty state
 
     # ---- rewrite playlist.js + radio-info.json LAST (atomic)
     _atomic_write(os.path.join(radio_dir, 'playlist.js'),
