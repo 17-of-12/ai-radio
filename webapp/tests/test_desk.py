@@ -228,12 +228,14 @@ class DeskTests(unittest.TestCase):
         self.assertEqual(e1['title'], 'Synthetic Song')
         self.assertEqual(e1['artist'], 'The Stupendium × The Cog is Dead')
         self.assertEqual(e1['src'],
-                         urllib.parse.quote('./tracks/01 - Synthetic-Song.mp3'))
+                         urllib.parse.quote(
+                             './tracks/20260101-120000-abcdef - Synthetic-Song.mp3'))
         self.assertEqual(e1['cover'], f'./assets/covers/{jid1}.png')
         self.assertEqual(e2['title'], 'The Cog is Dead × The Stupendium')
         self.assertEqual(e2['cover'], './assets/reactor.jpg')  # no cover -> fallback
 
-        t1 = os.path.join(exp_radio, 'tracks', '01 - Synthetic-Song.mp3')
+        t1 = os.path.join(exp_radio, 'tracks',
+                          '20260101-120000-abcdef - Synthetic-Song.mp3')
         with open(t1, 'rb') as f:
             self.assertEqual(f.read(), FAKE_MP3)
         self.assertTrue(os.path.isfile(os.path.join(exp_radio, 'assets', 'covers', jid1 + '.png')))
@@ -264,6 +266,22 @@ class DeskTests(unittest.TestCase):
                 self.assertNotIn(priv, t, f'private job field {priv!r} leaked into radio-info.json')
         self.assertEqual(doc['tracks'][0]['artists'][0]['name'], 'The Stupendium')
         self.assertEqual(doc['tracks'][0]['artists'][1]['name'], 'The Cog is Dead')
+
+        # stable names: a legacy order-prefixed file gets cleaned up, and a
+        # re-export with the same ids in reversed order keeps the same names
+        legacy = os.path.join(exp_radio, 'tracks', '01 - Synthetic-Song.mp3')
+        with open(legacy, 'wb') as f:
+            f.write(FAKE_MP3)
+        rev_entries = export_radio.export([jid2, jid1], exp_data, REPO, exp_radio)
+        self.assertEqual(
+            [e['src'] for e in rev_entries],
+            [urllib.parse.quote('./tracks/20260101-120001-00ff99 - The-Cog-is-Dead-\u00d7-The-Stupendium.mp3'),
+             urllib.parse.quote('./tracks/20260101-120000-abcdef - Synthetic-Song.mp3')])
+        self.assertFalse(os.path.exists(legacy),
+                         'legacy order-named file was not removed on re-export')
+        self.assertEqual(sorted(os.listdir(os.path.join(exp_radio, 'tracks'))),
+                         ['20260101-120000-abcdef - Synthetic-Song.mp3',
+                          '20260101-120001-00ff99 - The-Cog-is-Dead-\u00d7-The-Stupendium.mp3'])
 
     def test_07_head_mirrors_get(self):
         st, hd, body = request('HEAD', '/api/catalog')

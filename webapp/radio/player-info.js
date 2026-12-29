@@ -29,7 +29,7 @@
   if (typeof document === 'undefined' || typeof window === 'undefined' ||
       typeof fetch === 'undefined') return;
 
-  var INFO_URL = './radio-info.json';
+  var INFO_URL = (window.RADIO_BASE || './') + 'radio-info.json';
   var LINK_LABELS = {
     homepage: 'homepage',
     wikipedia: 'wikipedia',
@@ -54,12 +54,18 @@
     '<circle cx="9" cy="12" r="1.5"/><circle cx="15" cy="12" r="1.5"/>' +
     '<circle cx="9" cy="18" r="1.5"/><circle cx="15" cy="18" r="1.5"/></svg>';
 
-  /* Same rule the generator uses for its keys: decode, then strip one leading ./ */
+  /* Same rule the generator uses for its keys: decode, then strip one leading ./;
+     inline mode (window.RADIO_BASE) normalises entry src through the player base
+     ('/radio/tracks/...') while radio-info.json keeps 'tracks/...' keys, so strip
+     that base and any leading slash too. */
   function norm(s) {
     var out;
     try { out = decodeURIComponent(String(s == null ? '' : s)); }
     catch (e) { out = String(s == null ? '' : s); }
-    return out.replace(/^\.\//, '');
+    out = out.replace(/^\.\//, '').replace(/^\/+/, '');
+    var base = String(window.RADIO_BASE || '').replace(/^\.?\/+|\/+$/g, '');
+    if (base && out.indexOf(base + '/') === 0) out = out.slice(base.length + 1);
+    return out.replace(/^\/+/, '');
   }
 
   function esc(v) {
@@ -76,19 +82,25 @@
     catch (e) { return false; }
   }
 
-  /* Fusion desk manage mode: the app copy embedded in the desk's Radio tab
-     (iframe) gets first-class add/remove affordances. The iframe only posts
-     messages; the desk SPA owns the picker and all mutations. Standalone and
-     ?local pages keep today's behaviour: not embedded (window.self ===
-     window.top), no RADIO_DESK, or local mode means manageMode() is false
-     and none of this changes the page. */
+  /* Fusion desk manage mode: the app copy running in the desk's Radio tab
+     gets first-class add/remove affordances. Inline (window.RADIO_INLINE) it
+     is always managed unless ?local; the legacy ?embed iframe path keeps the
+     old RADIO_DESK + framed check. Messages go to the desk SPA (AIRadio.handle
+     inline, postMessage for the iframe); the desk owns the picker and all
+     mutations. Standalone and ?local pages keep today's behaviour: manageMode()
+     is false and none of this changes the page. */
   function manageMode() {
+    if (window.RADIO_INLINE) return !localMode();
     try {
       return !!window.RADIO_DESK && window.self !== window.top && !localMode();
     } catch (e) { return false; }
   }
 
   function post(msg) {
+    if (window.RADIO_INLINE && window.AIRadio && window.AIRadio.handle) {
+      window.AIRadio.handle(msg);
+      return;
+    }
     try { window.parent.postMessage(msg, location.origin); }
     catch (e) { /* no reachable parent — the button is inert there anyway */ }
   }
@@ -201,11 +213,12 @@
         if (!e) return;
         if (e.target === dlg) { dlg.close(); return; }  /* backdrop click */
         /* "open in fusion desk": when the player runs inside the desk's Radio tab
-           (iframe), don't navigate the frame — hand the job id to the parent. */
+           (inline, or the legacy iframe), don't navigate — hand the job id to
+           the desk (AIRadio.handle inline, postMessage to the parent). */
         var desk = e.target && e.target.closest ? e.target.closest('.ti-desk') : null;
-        if (desk && window.parent && window.parent !== window) {
+        if (desk && (window.RADIO_INLINE || (window.parent && window.parent !== window))) {
           if (e.preventDefault) e.preventDefault();
-          window.parent.postMessage({ type: 'airadio:openJob', id: dlg.dataset.jobId || '' }, location.origin);
+          post({ type: 'airadio:openJob', id: dlg.dataset.jobId || '' });
           dlg.close();
           return;
         }
@@ -302,19 +315,24 @@
     if (!rowsEl || !rowsEl.querySelectorAll) return;
     var rows = rowsEl.querySelectorAll('.row');
     var playlist = window.FUSION_PLAYLIST || [];
+    var missing = [];
     for (var i = 0; i < rows.length; i++) {
       var row = rows[i];
       if (!row) continue;
       if (row.dataset && row.dataset.infoDecorated) continue;
       var entry = playlist[i];
       if (!entry || !entry.src) continue;
-      var info = bySrc.get(norm(entry.src));
-      if (!info) continue;
+      var key = norm(entry.src);
+      var info = bySrc.get(key);
+      if (!info) { missing.push(key); continue; }
       var img = row.querySelector ? row.querySelector('img') : null;
       if (img && img.src && String(img.src).indexOf('blob:') === 0) continue;
       decorateRow(row, entry, info);
       if (row.dataset) row.dataset.infoDecorated = '1';
     }
+    /* A newly added track's entry appears in the live playlist before
+       radio-info.json has been refetched — refresh once and redecorate. */
+    if (missing.length) maybeRefreshInfo(missing);
     ensureQueueSummary();
   }
 
@@ -357,7 +375,7 @@
   /* ---- click-and-drag reordering (manage mode only) ----
      The desk owns the published playlist; the player only moves its own DOM
      rows and posts the resulting id order. The desk validates it as a
-     permutation of what it already knows (see app.js onRadioFrameMessage),
+     permutation of what it already knows (see app.js handleRadioMessage),
      so a forged or stale message can never add, drop or invent a track.
 
      Listeners are delegated on #rows: the bundle replaceChildren()s it on
@@ -653,83 +671,6 @@
     } catch (err) { /* private mode / storage disabled */ }
   }
 
-  /* ---- resume playback after a desk reload (manage mode only) ----
-     The desk stores {jid, t, playing, volume, muted, at} in sessionStorage
-     right before it reloads the player iframe. takeResume() consumes the
-     entry (single use, with a 30 s freshness window) and resumePlayback()
-     restores position, volume and play state on the matching row. */
-  var RESUME_KEY = 'airadio.resume';
-  var RESUME_MAX_AGE_MS = 30000;
-
-  function takeResume() {
-    try {
-      if (typeof sessionStorage === 'undefined' || !sessionStorage) return null;
-      var raw = sessionStorage.getItem(RESUME_KEY);
-      if (!raw) return null;
-      sessionStorage.removeItem(RESUME_KEY);
-      var o = JSON.parse(raw);
-      if (!o || typeof o.jid !== 'string' || !o.jid) return null;
-      if (typeof o.at !== 'number' || Date.now() - o.at > RESUME_MAX_AGE_MS
-          || o.at - Date.now() > 5000) return null;
-      return o;
-    } catch (err) { return null; }
-  }
-
-  function resumePlayback(pb) {
-    var host = document.querySelector ? document.querySelector('#rows') : null;
-    var rows = host && host.querySelectorAll ? host.querySelectorAll('.row') : [];
-    var playlist = window.FUSION_PLAYLIST || [];
-    var idx = -1;
-    var i;
-    for (i = 0; i < rows.length; i++) {
-      if (rows[i].dataset && rows[i].dataset.jobId === pb.jid) { idx = i; break; }
-    }
-    if (idx < 0) {
-      for (i = 0; i < playlist.length; i++) {
-        var info = bySrc.get(norm(playlist[i].src));
-        if (info && info.job_id === pb.jid) { idx = i; break; }
-      }
-    }
-    if (idx < 0 || !rows[idx]) return;
-    var track = rows[idx].querySelector ? rows[idx].querySelector('.track') : null;
-    if (track && track.click) track.click();
-    var a = document.querySelector ? document.querySelector('#audio') : null;
-    if (!a) return;
-    try {
-      if (typeof pb.volume === 'number' && isFinite(pb.volume)) {
-        a.volume = Math.min(1, Math.max(0, pb.volume));
-        var vol = document.querySelector('#volume');
-        if (vol) vol.value = String(a.volume);
-      }
-      if (pb.muted) a.muted = true;
-    } catch (err) { /* no volume control on this UA */ }
-    var applied = false;
-    function apply() {
-      if (applied) return;
-      applied = true;
-      try {
-        var t = Number(pb.t) || 0;
-        if (t > 0) {
-          if (typeof a.duration === 'number' && isFinite(a.duration) && a.duration > 0
-              && t > a.duration - 0.5) t = Math.max(0, a.duration - 0.5);
-          a.currentTime = t;
-        }
-      } catch (err) { /* not seekable yet */ }
-      if (pb.playing) {
-        var pr = null;
-        try { pr = a.play(); } catch (err) { /* noop */ }
-        if (pr && pr.catch) pr.catch(function () { post({ type: 'airadio:resumeBlocked' }); });
-      } else {
-        try { a.pause(); } catch (err) { /* noop */ }
-      }
-    }
-    if (typeof a.readyState === 'number' && a.readyState >= 1) apply();
-    else {
-      if (a.addEventListener) a.addEventListener('loadedmetadata', apply, { once: true });
-      if (typeof setTimeout === 'function') setTimeout(apply, 1500);
-    }
-  }
-
   /* Keyboard equivalent: focus a grip, ArrowUp/ArrowDown moves the row one
      step. Same commit, same message — the handle is the accessible path. */
   function onKeyDown(e) {
@@ -801,10 +742,6 @@
     decorateRows();
     wireReorder();
     if (manageMode()) restoreRowsScroll();
-    if (manageMode()) {
-      var pb = takeResume();
-      if (pb) resumePlayback(pb);
-    }
     ensureQueueSummary();
     var rowsEl = document.querySelector('#rows');
     if (rowsEl && typeof MutationObserver !== 'undefined') {
@@ -817,19 +754,35 @@
 
   if (manageMode()) buildDeskManage();
 
-  fetch(INFO_URL, { cache: 'no-store' })
-    .then(function (r) {
-      if (!r || !r.ok) throw new Error('radio-info.json status');
-      return r.json();
-    })
-    .then(function (data) {
-      var tracks = data && Array.isArray(data.tracks) ? data.tracks : [];
-      bySrc = new Map();
-      tracks.forEach(function (t) {
-        if (t && t.src) bySrc.set(norm(t.src), t);
+  var infoLoading = false, lastMissing = '';
+
+  function loadInfo() {
+    return fetch(INFO_URL, { cache: 'no-store' })
+      .then(function (r) {
+        if (!r || !r.ok) throw new Error('radio-info.json status');
+        return r.json();
+      })
+      .then(function (data) {
+        var tracks = data && Array.isArray(data.tracks) ? data.tracks : [];
+        bySrc = new Map();
+        tracks.forEach(function (t) {
+          if (t && t.src) bySrc.set(norm(t.src), t);
+        });
       });
-      init();
-    })
+  }
+
+  function maybeRefreshInfo(missing) {
+    var sig = missing.join('|');
+    if (infoLoading || sig === lastMissing) return;
+    lastMissing = sig;
+    infoLoading = true;
+    loadInfo()
+      .then(function () { infoLoading = false; decorateRows(); })
+      .catch(function () { infoLoading = false; });
+  }
+
+  loadInfo()
+    .then(init)
     .catch(function () {
       /* no overlay — the music keeps playing */
     });
