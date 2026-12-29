@@ -21,6 +21,8 @@
  *   L. manage-mode drag reorder: grip, row job ids, DnD sequence, keyboard
  *   M. manage-mode drag fixes: dragStart/dragEnd desk feedback, drop side
  *      recomputed from the drop event, edge auto-scroll, #rows scroll persist
+ *   N. queue summary (track count + total runtime) and resume playback
+ *      after a desk reload (position/volume/state from sessionStorage)
  *
  * Data source — never a hardcoded host path:
  *   node test-player-info.js [/path/to/radio]
@@ -655,13 +657,37 @@ function makeRow(coverSrc) {
 /* ---------- environment: fresh globals + fresh module require ---------- */
 function freshEnv({ search = '', playlist, jsonInfo, failFetch = false, radioDesk = false, buildRows = true,
                     embedded = false, parent = null, sessionStorage = null, raf = false,
-                    innerHeight = 0, getComputedStyle = null } = {}) {
+                    innerHeight = 0, getComputedStyle = null, audio = false, audioReadyState = 1 } = {}) {
   delete require.cache[MODULE];
   const doc = makeDocument();
   const rowsEl = el('div'); rowsEl.setAttribute('id', 'rows');
   doc.body.appendChild(rowsEl);
+  /* record which row's .track click() fires (resume playback), by row index */
+  const trackClicks = [];
   if (buildRows && playlist) {
-    playlist.forEach((e) => rowsEl.appendChild(makeRow(e.cover || './assets/covers/x.png')));
+    playlist.forEach((e, i) => {
+      const row = makeRow(e.cover || './assets/covers/x.png');
+      const track = row.querySelector('.track');
+      track.click = () => { trackClicks.push(i); };
+      rowsEl.appendChild(row);
+    });
+  }
+  /* optional fake #audio element for resume-playback tests: play()/pause()
+     count calls, fireAudio() dispatches a DOM event (e.g. loadedmetadata) */
+  let audioEl = null;
+  if (audio) {
+    audioEl = el('audio');
+    audioEl.setAttribute('id', 'audio');
+    audioEl.volume = 1;
+    audioEl.muted = false;
+    audioEl.currentTime = 0;
+    audioEl.duration = NaN;
+    audioEl.readyState = audioReadyState;
+    audioEl.playCalls = 0;
+    audioEl.pauseCalls = 0;
+    audioEl.play = () => { audioEl.playCalls++; return Promise.resolve(); };
+    audioEl.pause = () => { audioEl.pauseCalls++; };
+    doc.body.appendChild(audioEl);
   }
   const window = { FUSION_PLAYLIST: playlist, RADIO_DESK: radioDesk, innerHeight };
   window.getComputedStyle = getComputedStyle || (() => ({ overflowY: 'visible' }));
@@ -706,6 +732,8 @@ function freshEnv({ search = '', playlist, jsonInfo, failFetch = false, radioDes
   require(MODULE);
   return {
     doc, rowsEl, window, obs: () => obs, parent,
+    audio: audioEl, trackClicks,
+    fireAudio: (t) => { if (audioEl) audioEl.dispatch(t); },
     setElementAtPoint: (node) => doc._setElementAtPoint(node),
     sessionStorage: global.sessionStorage || null,
     flushRaf: () => {
@@ -1441,6 +1469,123 @@ function decoratedRows(rowsEl) {
     await sleep(30);
     check('saved #rows scroll position is restored after init',
       h2.env.rowsEl.scrollTop === 77, String(h2.env.rowsEl.scrollTop));
+  }
+
+  /* ---- N. queue summary + resume playback after a desk reload ---- */
+  console.log('\nN. queue summary and resume playback');
+  {
+    const jobOf = new Map(infoDoc.tracks.map((t) => [norm(t.src), t.job_id]));
+    /* the .queue-head the summary lands in: #playlist-heading + our span */
+    const mkHead = (env) => {
+      const head = el('div'); head.className = 'queue-head';
+      const h2 = el('h2'); h2.setAttribute('id', 'playlist-heading'); h2.textContent = 'Playlist';
+      head.appendChild(h2);
+      env.doc.body.appendChild(head);
+      return head;
+    };
+    const summary = (env) => env.doc.querySelector('#queue-summary');
+
+    /* -- 1. three entries with durations: count + total runtime -- */
+    const pl3 = [
+      { title: 'A', artist: 'x', src: './a.mp3', duration: 200 },
+      { title: 'B', artist: 'x', src: './b.mp3', duration: 100 },
+      { title: 'C', artist: 'x', src: './c.mp3', duration: 60 }
+    ];
+    const s1 = freshEnv({ playlist: pl3, jsonInfo: { tracks: [] } });
+    mkHead(s1);
+    await sleep(30);
+    check('summary: 3 tracks with durations 200+100+60 → "3 tracks · 6:00", visible',
+      summary(s1) && summary(s1).textContent === '3 tracks · 6:00'
+      && summary(s1).hidden === false,
+      summary(s1) ? JSON.stringify(summary(s1).textContent) : 'no span');
+
+    /* -- 4. the sum updates when the playlist changes (rows rebuilt).
+          Runs while s1's globals are still current: a later freshEnv() would
+          replace global.window/document and the observer callback would act
+          on the wrong env. -- */
+    s1.window.FUSION_PLAYLIST = pl3.slice(0, 2);   // 200 + 100 = 300 → 5:00
+    s1.rowsEl.children.length = 0;
+    s1.rowsEl.appendChild(makeRow());
+    s1.rowsEl.appendChild(makeRow());
+    const obsN = s1.obs();
+    obsN.cb([], obsN);   // what the observer would do after replaceChildren()
+    check('summary updates after a rows rebuild',
+      summary(s1) && summary(s1).textContent === '2 tracks · 5:00',
+      summary(s1) && summary(s1).textContent);
+
+    /* -- 2. single track, singular noun -- */
+    const s2 = freshEnv({ playlist: [{ title: 'A', artist: 'x', src: './a.mp3', duration: 90 }],
+      jsonInfo: { tracks: [] } });
+    mkHead(s2);
+    await sleep(30);
+    check('summary: 1 track duration 90 → "1 track · 1:30"',
+      summary(s2) && summary(s2).textContent === '1 track · 1:30',
+      summary(s2) && summary(s2).textContent);
+
+    /* -- 3. no durations at all: count only, no runtime suffix -- */
+    const s3 = freshEnv({ playlist: [
+      { title: 'A', artist: 'x', src: './a.mp3' },
+      { title: 'B', artist: 'x', src: './b.mp3' },
+      { title: 'C', artist: 'x', src: './c.mp3' }], jsonInfo: { tracks: [] } });
+    mkHead(s3);
+    await sleep(30);
+    check('summary: 3 entries without duration → "3 tracks" (no runtime)',
+      summary(s3) && summary(s3).textContent === '3 tracks',
+      summary(s3) && summary(s3).textContent);
+
+    /* -- 5. resume playing=true: row clicked, volume/muted restored, seek +
+          play once metadata lands, key consumed -- */
+    const jid = jobOf.get(norm(playlist[1].src));
+    const mkResumeEnv = (override) => freshEnv(Object.assign({
+      playlist, jsonInfo: infoDoc, radioDesk: true, embedded: true,
+      parent: { postMessage: () => {} }, audio: true, audioReadyState: 0,
+      sessionStorage: { 'airadio.resume': JSON.stringify(Object.assign({
+        jid, t: 42, playing: true, volume: 0.4, muted: true, at: Date.now()
+      }, override || {})) }
+    }));
+    const r5 = mkResumeEnv();
+    await sleep(30);
+    check('resume: the matching row\u2019s .track was clicked (row index 1)',
+      r5.trackClicks.length === 1 && r5.trackClicks[0] === 1, JSON.stringify(r5.trackClicks));
+    check('resume: audio.volume restored to 0.4 and muted',
+      r5.audio && r5.audio.volume === 0.4 && r5.audio.muted === true,
+      r5.audio ? String(r5.audio.volume) + '/' + String(r5.audio.muted) : 'no audio');
+    check('resume: nothing applied before loadedmetadata (readyState 0)',
+      r5.audio && r5.audio.currentTime === 0 && r5.audio.playCalls === 0);
+    r5.fireAudio('loadedmetadata');
+    check('resume: loadedmetadata seeks to t=42 and calls play() once',
+      r5.audio && r5.audio.currentTime === 42 && r5.audio.playCalls === 1,
+      r5.audio ? String(r5.audio.currentTime) + '/' + String(r5.audio.playCalls) : 'no audio');
+    check('resume: airadio.resume key removed after take',
+      r5.sessionStorage && r5.sessionStorage.getItem('airadio.resume') === null);
+
+    /* -- 6. playing=false: pause(), no play(), position still restored -- */
+    const r6 = mkResumeEnv({ playing: false });
+    await sleep(30);
+    r6.fireAudio('loadedmetadata');
+    check('resume playing=false: pause() called, play() not, currentTime still 42',
+      r6.audio && r6.audio.pauseCalls === 1 && r6.audio.playCalls === 0
+      && r6.audio.currentTime === 42,
+      r6.audio ? `pause=${r6.audio.pauseCalls} play=${r6.audio.playCalls} t=${r6.audio.currentTime}` : 'no audio');
+
+    /* -- 7. stale entry (> 30 s old): rejected, but the key is consumed -- */
+    const r7 = mkResumeEnv({ at: Date.now() - 60000 });
+    await sleep(30);
+    check('stale resume: no row clicked, no play/pause',
+      r7.trackClicks.length === 0 && r7.audio && r7.audio.playCalls === 0
+      && r7.audio.pauseCalls === 0);
+    check('stale resume: key still removed',
+      r7.sessionStorage && r7.sessionStorage.getItem('airadio.resume') === null);
+
+    /* -- 8. malformed JSON: no throw, key consumed, nothing restored -- */
+    const r8 = freshEnv({ playlist, jsonInfo: infoDoc, radioDesk: true, embedded: true,
+      parent: { postMessage: () => {} }, audio: true, audioReadyState: 0,
+      sessionStorage: { 'airadio.resume': '{not json' } });
+    let threw = false;
+    await sleep(30);
+    check('malformed resume JSON: no throw, no row clicked, key removed',
+      !threw && r8.trackClicks.length === 0
+      && r8.sessionStorage && r8.sessionStorage.getItem('airadio.resume') === null);
   }
 
   console.log(`\n${passed} passed, ${failed} failed`);
