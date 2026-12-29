@@ -94,6 +94,22 @@ and artwork services and can update catalog files.
 An artist can count as attempted even if no cover was found. Check `has_art` in
 `GET /api/catalog` for both artists before testing covers.
 
+## Test suite
+
+Run from the repo root (dev tree or release tree):
+
+```sh
+python3 webapp/tests/run_all.py
+```
+
+Stdlib-only, no GPU, no external network: it starts a throwaway desk server
+on 127.0.0.1 pointed at the stub backends (`backends/stubs/serve.py`), with
+every writable dir under a /tmp scratch dir that it deletes afterwards. The
+python3 contract suite covers auth, the catalog, the fusion draft, a 15-second
+render round-trip, radio publish, the exporter and HEAD handling; the node
+half runs the player harness (`webapp/radio/test-player-info.js`). Both must
+pass; any failure exits non-zero.
+
 ## Check the requested services
 
 Use [the service settings](BACKENDS.md#service-settings) for the app process. Set only the

@@ -19,6 +19,8 @@
  *   I. window.RADIO_DESK adds the "open in fusion desk" link, and only then
  *   J. manage mode: remove button + desk-manage chrome
  *   L. manage-mode drag reorder: grip, row job ids, DnD sequence, keyboard
+ *   M. manage-mode drag fixes: dragStart/dragEnd desk feedback, drop side
+ *      recomputed from the drop event, edge auto-scroll, #rows scroll persist
  *
  * Data source — never a hardcoded host path:
  *   node test-player-info.js [/path/to/radio]
@@ -620,7 +622,21 @@ function makeDocument() {
     walk(root);
     return out[0] || null;
   };
-  return { body, createElement: (t) => el(t), querySelector: q, documentElement: root, _root: root };
+  /* document-level listeners (capture-phase drag guards register here) */
+  const listeners = {};
+  /* configurable elementFromPoint stub (default null = nothing under the point) */
+  let elementAtPoint = null;
+  return {
+    body,
+    createElement: (t) => el(t),
+    querySelector: q,
+    documentElement: root,
+    _root: root,
+    elementFromPoint: () => elementAtPoint,
+    _setElementAtPoint: (node) => { elementAtPoint = node || null; },
+    addEventListener(t, fn) { (listeners[t] = listeners[t] || []).push(fn); },
+    dispatch(t, ev = {}) { (listeners[t] || []).slice().forEach((fn) => fn(ev)); }
+  };
 }
 
 function makeRow(coverSrc) {
@@ -638,7 +654,8 @@ function makeRow(coverSrc) {
 
 /* ---------- environment: fresh globals + fresh module require ---------- */
 function freshEnv({ search = '', playlist, jsonInfo, failFetch = false, radioDesk = false, buildRows = true,
-                    embedded = false, parent = null } = {}) {
+                    embedded = false, parent = null, sessionStorage = null, raf = false,
+                    innerHeight = 0, getComputedStyle = null } = {}) {
   delete require.cache[MODULE];
   const doc = makeDocument();
   const rowsEl = el('div'); rowsEl.setAttribute('id', 'rows');
@@ -646,7 +663,11 @@ function freshEnv({ search = '', playlist, jsonInfo, failFetch = false, radioDes
   if (buildRows && playlist) {
     playlist.forEach((e) => rowsEl.appendChild(makeRow(e.cover || './assets/covers/x.png')));
   }
-  const window = { FUSION_PLAYLIST: playlist, RADIO_DESK: radioDesk };
+  const window = { FUSION_PLAYLIST: playlist, RADIO_DESK: radioDesk, innerHeight };
+  window.getComputedStyle = getComputedStyle || (() => ({ overflowY: 'visible' }));
+  /* controllable rAF queue: flushRaf() runs exactly one generation of it */
+  const rafQueue = [];
+  if (raf) window.requestAnimationFrame = (fn) => { rafQueue.push(fn); return rafQueue.length; };
   if (embedded) {
     /* distinct self/top objects = the page runs inside an iframe. The default
        environment has self === top (both undefined), so manageMode() — and
@@ -661,6 +682,18 @@ function freshEnv({ search = '', playlist, jsonInfo, failFetch = false, radioDes
     constructor(cb) { this.cb = cb; obs = this; }
     observe() {}
   }
+  /* sessionStorage: a fresh stub per env, deleted between envs so stubs never
+     leak; the option is the preloaded backing store (a plain object) */
+  delete global.sessionStorage;
+  let store = null;
+  if (sessionStorage) {
+    store = Object.assign({}, sessionStorage);
+    global.sessionStorage = {
+      getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+      setItem: (k, v) => { store[k] = String(v); },
+      removeItem: (k) => { delete store[k]; }
+    };
+  }
   global.window = window;
   global.document = doc;
   global.location = location;
@@ -671,7 +704,15 @@ function freshEnv({ search = '', playlist, jsonInfo, failFetch = false, radioDes
     return { ok: true, json: async () => jsonInfo };
   };
   require(MODULE);
-  return { doc, rowsEl, window, obs: () => obs, parent };
+  return {
+    doc, rowsEl, window, obs: () => obs, parent,
+    setElementAtPoint: (node) => doc._setElementAtPoint(node),
+    sessionStorage: global.sessionStorage || null,
+    flushRaf: () => {
+      const batch = rafQueue.splice(0, rafQueue.length);
+      batch.forEach((fn) => fn());
+    }
+  };
 }
 
 function decoratedRows(rowsEl) {
@@ -1168,6 +1209,238 @@ function decoratedRows(rowsEl) {
     const local = freshEnv({ playlist, jsonInfo: infoDoc, radioDesk: true, embedded: true, search: '?local' });
     await sleep(30);
     check('?local in the desk: no .drag-btn', local.rowsEl.querySelectorAll('.drag-btn').length === 0);
+  }
+
+  /* ---- M. manage-mode drag fixes: desk feedback, drop side, auto-scroll,
+            scroll persistence ---- */
+  console.log('\nM. manage-mode drag fixes');
+  {
+    const jobOf = new Map(infoDoc.tracks.map((t) => [norm(t.src), t.job_id]));
+    const orderIds = playlist.map((e) => jobOf.get(norm(e.src)));
+    const idOrder = (rowsEl) => rowsEl.querySelectorAll('.row').map((r) => r.dataset.jobId);
+    const types = (msgs) => msgs.map((m) => m.type);
+    const moved = (from, to, after) => {
+      const rest = orderIds.filter((_, i) => i !== from);
+      const at = rest.indexOf(orderIds[to]);
+      const cut = after ? at + 1 : at;
+      return [...rest.slice(0, cut), orderIds[from], ...rest.slice(cut)];
+    };
+    const stubRects = (rowsEl) => rowsEl.querySelectorAll('.row').forEach((r, i) => {
+      r.getBoundingClientRect = () => ({ top: i * 40, bottom: i * 40 + 40, height: 40 });
+    });
+    const mkEnv = (extra = {}) => {
+      const posted = [];
+      const env = freshEnv(Object.assign({ playlist, jsonInfo: infoDoc, radioDesk: true,
+        embedded: true, parent: { postMessage: (m) => posted.push(m) } }, extra));
+      return { env, posted };
+    };
+    const dt = { effectAllowed: '', data: {}, setData(k, v) { this.data[k] = v; } };
+
+    /* -- a. valid drop: dragStart before reorderTracks, one dragEnd -- */
+    const a = mkEnv();
+    await sleep(30);
+    stubRects(a.env.rowsEl);
+    const arows = a.env.rowsEl.querySelectorAll('.row');
+    a.env.rowsEl.dispatch('dragstart', { target: arows[0].querySelector('.drag-btn'), dataTransfer: dt });
+    a.env.rowsEl.dispatch('dragover', { target: arows[2], clientY: 2 * 40 + 35 });
+    a.env.rowsEl.dispatch('drop', { target: arows[2], clientY: 2 * 40 + 35 });
+    a.env.rowsEl.dispatch('dragend', { target: arows[0].querySelector('.drag-btn') });
+    const at = types(a.posted);
+    check('valid drop posts exactly one dragStart, one reorderTracks, one dragEnd',
+      at.filter((t) => t === 'airadio:dragStart').length === 1
+      && at.filter((t) => t === 'airadio:reorderTracks').length === 1
+      && at.filter((t) => t === 'airadio:dragEnd').length === 1, JSON.stringify(a.posted));
+    check('dragStart is posted before reorderTracks',
+      at.indexOf('airadio:dragStart') < at.indexOf('airadio:reorderTracks'));
+    check('valid drop still moves the row and posts the new order',
+      idOrder(a.env.rowsEl).join('\u0001') === moved(0, 2, true).join('\u0001'),
+      idOrder(a.env.rowsEl).join(','));
+
+    /* -- b. cancelled drag: dragstart then dragend, no drop -- */
+    const b = mkEnv();
+    await sleep(30);
+    stubRects(b.env.rowsEl);
+    const brows = b.env.rowsEl.querySelectorAll('.row');
+    b.env.rowsEl.dispatch('dragstart', { target: brows[2].querySelector('.drag-btn'), dataTransfer: dt });
+    b.env.rowsEl.dispatch('dragend', { target: brows[2].querySelector('.drag-btn') });
+    const bt = types(b.posted);
+    check('cancelled drag posts no reorderTracks',
+      !bt.includes('airadio:reorderTracks'), JSON.stringify(b.posted));
+    check('cancelled drag posts exactly one dragEnd',
+      bt.filter((t) => t === 'airadio:dragEnd').length === 1, JSON.stringify(b.posted));
+    check('cancelled drag leaves the DOM order unchanged',
+      idOrder(b.env.rowsEl).join('\u0001') === orderIds.join('\u0001'));
+
+    /* -- c. drop outside #rows: the document-level guard preventDefaults -- */
+    const c = mkEnv();
+    await sleep(30);
+    stubRects(c.env.rowsEl);
+    const crows = c.env.rowsEl.querySelectorAll('.row');
+    c.env.rowsEl.dispatch('dragstart', { target: crows[1].querySelector('.drag-btn'), dataTransfer: dt });
+    let cPrevented = 0;
+    c.env.doc.dispatch('drop', { preventDefault: () => { cPrevented++; } });
+    check('document drop guard calls preventDefault while a drag is active',
+      cPrevented === 1, String(cPrevented));
+    c.env.rowsEl.dispatch('dragend', { target: crows[1].querySelector('.drag-btn') });
+    const ct = types(c.posted);
+    check('drop outside #rows posts no reorderTracks',
+      !ct.includes('airadio:reorderTracks'), JSON.stringify(c.posted));
+    check('drop outside #rows posts exactly one dragEnd',
+      ct.filter((t) => t === 'airadio:dragEnd').length === 1, JSON.stringify(c.posted));
+    check('drop outside #rows leaves the DOM order unchanged',
+      idOrder(c.env.rowsEl).join('\u0001') === orderIds.join('\u0001'));
+
+    /* -- d. the drop side comes from the drop event's clientY, not the last
+          dragover's stale flag -- */
+    const d = mkEnv();
+    await sleep(30);
+    stubRects(d.env.rowsEl);
+    const drows = d.env.rowsEl.querySelectorAll('.row');
+    d.env.rowsEl.dispatch('dragstart', { target: drows[0].querySelector('.drag-btn'), dataTransfer: dt });
+    d.env.rowsEl.dispatch('dragover', { target: drows[2], clientY: 2 * 40 + 5 });   // above midpoint
+    check('dragover above the midpoint marked drop-before',
+      drows[2].classList.contains('drop-before') && !drows[2].classList.contains('drop-after'));
+    d.env.rowsEl.dispatch('drop', { target: drows[2], clientY: 2 * 40 + 35 });      // below midpoint
+    check('drop below the midpoint lands AFTER the target (side recomputed at drop)',
+      idOrder(d.env.rowsEl).join('\u0001') === moved(0, 2, true).join('\u0001'),
+      idOrder(d.env.rowsEl).join(','));
+    const dd = mkEnv();
+    await sleep(30);
+    stubRects(dd.env.rowsEl);
+    const ddrows = dd.env.rowsEl.querySelectorAll('.row');
+    dd.env.rowsEl.dispatch('dragstart', { target: ddrows[0].querySelector('.drag-btn'), dataTransfer: dt });
+    dd.env.rowsEl.dispatch('dragover', { target: ddrows[1], clientY: 1 * 40 + 35 }); // below midpoint
+    check('dragover below the midpoint marked drop-after',
+      ddrows[1].classList.contains('drop-after') && !ddrows[1].classList.contains('drop-before'));
+    dd.env.rowsEl.dispatch('drop', { target: ddrows[1], clientY: 1 * 40 + 5 });      // above midpoint
+    check('drop above the midpoint lands BEFORE the target (side recomputed at drop)',
+      idOrder(dd.env.rowsEl).join('\u0001') === moved(0, 1, false).join('\u0001'),
+      idOrder(dd.env.rowsEl).join(','));
+
+    /* -- e. dragover with no row (target = #rows itself) clears the marks -- */
+    const e = mkEnv();
+    await sleep(30);
+    stubRects(e.env.rowsEl);
+    const erows = e.env.rowsEl.querySelectorAll('.row');
+    e.env.rowsEl.dispatch('dragstart', { target: erows[0].querySelector('.drag-btn'), dataTransfer: dt });
+    e.env.rowsEl.dispatch('dragover', { target: erows[3], clientY: 3 * 40 + 35 });
+    check('mid-drag: drop-after marked on the target row',
+      erows[3].classList.contains('drop-after'));
+    e.env.rowsEl.dispatch('dragover', { target: e.env.rowsEl, clientY: 3 * 40 + 35 });
+    check('dragover with no row clears drop-before/drop-after marks',
+      !e.env.rowsEl.querySelector('.drop-before') && !e.env.rowsEl.querySelector('.drop-after'));
+
+    /* -- f. auto-scroll: dragover near the edges of a scrollable #rows -- */
+    const mkScrollEnv = () => {
+      const posted = [];
+      const env = freshEnv({ playlist, jsonInfo: infoDoc, radioDesk: true, embedded: true,
+        parent: { postMessage: (m) => posted.push(m) }, raf: true, innerHeight: 400 });
+      const rowsEl = env.rowsEl;
+      rowsEl.scrollTop = 0;
+      rowsEl.scrollHeight = 1000;
+      rowsEl.clientHeight = 400;
+      rowsEl.getBoundingClientRect = () => ({ top: 0, bottom: 400, height: 400 });
+      stubRects(rowsEl);
+      env.window.getComputedStyle = (node) =>
+        node === rowsEl ? { overflowY: 'auto' } : { overflowY: 'visible' };
+      return { env, posted };
+    };
+    const fsc = mkScrollEnv();
+    await sleep(30);
+    const sfsc = fsc.env.rowsEl;
+    const srows = sfsc.querySelectorAll('.row');
+    sfsc.dispatch('dragstart', { target: srows[0].querySelector('.drag-btn'), dataTransfer: dt });
+    sfsc.scrollTop = 200;
+    sfsc.dispatch('dragover', { clientY: 10 });
+    fsc.env.flushRaf();
+    check('dragover in the top edge band scrolls #rows up',
+      sfsc.scrollTop < 200, String(sfsc.scrollTop));
+    const upTop = sfsc.scrollTop;
+    sfsc.dispatch('dragover', { clientY: 390 });
+    fsc.env.flushRaf();
+    check('dragover in the bottom edge band scrolls #rows down',
+      sfsc.scrollTop > upTop, String(sfsc.scrollTop));
+    sfsc.scrollTop = 0;
+    sfsc.dispatch('dragover', { clientY: 10 });
+    fsc.env.flushRaf();
+    check('auto-scroll clamps at scrollTop 0 (no negative scroll)',
+      sfsc.scrollTop === 0, String(sfsc.scrollTop));
+    sfsc.dispatch('dragend', { target: srows[0].querySelector('.drag-btn') });
+    const afterEnd = sfsc.scrollTop;
+    fsc.env.flushRaf();
+    check('pending rAF after dragend does not move #rows',
+      sfsc.scrollTop === afterEnd, String(sfsc.scrollTop));
+
+    /* -- g. the document-level dragover feeds the loop outside #rows -- */
+    const gsc = mkScrollEnv();
+    await sleep(30);
+    const sg = gsc.env.rowsEl;
+    const sgrows = sg.querySelectorAll('.row');
+    sg.dispatch('dragstart', { target: sgrows[0].querySelector('.drag-btn'), dataTransfer: dt });
+    sg.scrollTop = 200;
+    gsc.env.doc.dispatch('dragover', { clientY: -10, preventDefault() {} });
+    gsc.env.flushRaf();
+    check('dragover above the window (outer band) scrolls #rows up',
+      sg.scrollTop < 200, String(sg.scrollTop));
+    sg.dispatch('dragend', { target: sgrows[0].querySelector('.drag-btn') });
+
+    /* -- i. dragend without a drop (Chromium suppresses dragover/drop during
+          auto-scroll): the release point resolves the move via
+          document.elementFromPoint -- */
+    const i1 = mkEnv();
+    await sleep(30);
+    stubRects(i1.env.rowsEl);
+    const i1rows = i1.env.rowsEl.querySelectorAll('.row');
+    i1.env.setElementAtPoint(i1rows[2]);
+    i1.env.rowsEl.dispatch('dragstart', { target: i1rows[0].querySelector('.drag-btn'), dataTransfer: dt });
+    i1.env.rowsEl.dispatch('dragend', { target: i1rows[0].querySelector('.drag-btn'), clientX: 50, clientY: 2 * 40 + 35 });
+    const i1t = types(i1.posted);
+    check('dragend without a drop lands the row after the elementFromPoint row (below midpoint)',
+      idOrder(i1.env.rowsEl).join('\u0001') === moved(0, 2, true).join('\u0001'),
+      idOrder(i1.env.rowsEl).join(','));
+    check('dragend-resolved move posts exactly one reorderTracks with the new order',
+      i1t.filter((t) => t === 'airadio:reorderTracks').length === 1
+      && i1.posted.find((m) => m.type === 'airadio:reorderTracks').ids.join('\u0001') === moved(0, 2, true).join('\u0001'),
+      JSON.stringify(i1.posted));
+    check('dragend-resolved move posts exactly one dragEnd',
+      i1t.filter((t) => t === 'airadio:dragEnd').length === 1, JSON.stringify(i1.posted));
+    const i2 = mkEnv();
+    await sleep(30);
+    stubRects(i2.env.rowsEl);
+    const i2rows = i2.env.rowsEl.querySelectorAll('.row');
+    i2.env.setElementAtPoint(i2rows[2]);
+    i2.env.rowsEl.dispatch('dragstart', { target: i2rows[0].querySelector('.drag-btn'), dataTransfer: dt });
+    i2.env.rowsEl.dispatch('dragend', { target: i2rows[0].querySelector('.drag-btn'), clientX: 50, clientY: 2 * 40 + 5 });
+    check('dragend without a drop lands the row before the elementFromPoint row (above midpoint)',
+      idOrder(i2.env.rowsEl).join('\u0001') === moved(0, 2, false).join('\u0001'),
+      idOrder(i2.env.rowsEl).join(','));
+    const i3 = mkEnv();
+    await sleep(30);
+    stubRects(i3.env.rowsEl);
+    const i3rows = i3.env.rowsEl.querySelectorAll('.row');
+    /* elementFromPoint defaults to null: nothing under the release point */
+    i3.env.rowsEl.dispatch('dragstart', { target: i3rows[0].querySelector('.drag-btn'), dataTransfer: dt });
+    i3.env.rowsEl.dispatch('dragend', { target: i3rows[0].querySelector('.drag-btn'), clientX: 50, clientY: 2 * 40 + 35 });
+    const i3t = types(i3.posted);
+    check('dragend with nothing under the point leaves the order unchanged',
+      !i3t.includes('airadio:reorderTracks')
+      && idOrder(i3.env.rowsEl).join('\u0001') === orderIds.join('\u0001'),
+      JSON.stringify(i3.posted));
+    check('dragend with nothing under the point posts exactly one dragEnd',
+      i3t.filter((t) => t === 'airadio:dragEnd').length === 1, JSON.stringify(i3.posted));
+
+    /* -- h. #rows scroll persistence through sessionStorage -- */
+    const hEnv = mkEnv({ sessionStorage: {} });
+    await sleep(30);
+    hEnv.env.rowsEl.scrollTop = 123;
+    hEnv.env.rowsEl.dispatch('scroll', {});
+    check('scroll on #rows stores the position under airadio.rowsScroll',
+      hEnv.env.sessionStorage.getItem('airadio.rowsScroll') === '123',
+      String(hEnv.env.sessionStorage.getItem('airadio.rowsScroll')));
+    const h2 = mkEnv({ sessionStorage: { 'airadio.rowsScroll': '77' } });
+    await sleep(30);
+    check('saved #rows scroll position is restored after init',
+      h2.env.rowsEl.scrollTop === 77, String(h2.env.rowsEl.scrollTop));
   }
 
   console.log(`\n${passed} passed, ${failed} failed`);

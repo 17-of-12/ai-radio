@@ -41,6 +41,56 @@ deployment specifics; this file references it by name only.
   `python3 webapp/server.py`. Do not add third-party Python dependencies.
   The player test harness runs on plain Node with no packages.
 
+## 0.5 Live production environment
+
+The production deployment is **LIVE and user-driven**. The operator uses
+the station daily, so the catalog, the track library, the cover art, and
+the job store change every day by legitimate product use. Daily change is
+**expected activity, not drift**: an audit that pins a snapshot of the
+catalog, library, or art will file a false finding every day. Auditors and
+agents working against the live deployment therefore check **invariants**
+— properties that hold no matter what the user does — and never check
+snapshot equality against a previously recorded state.
+
+The ten invariants of the live deployment:
+
+1. The service is alive: the app unit is active, the web port is
+   listening, and it is not crash-looping (bounded restart count per day).
+2. The auth gate holds: unauthenticated desk API calls are rejected
+   (401), and an authenticated session works (the password is read into a
+   shell variable on the app host and never printed or transferred).
+3. The core API answers: the catalog lists at least the public floor of
+   artists (a floor, never a ceiling — the count grows with use), the
+   deterministic fusion draft for the README pair is nonempty, the job
+   list parses, and the radio playlist endpoint answers.
+4. The station playlist is the operator-approved list, exactly and in
+   order (see the ground rules; the approved ids live in the private
+   runbook, never in this file).
+5. The exported player is self-consistent: the generated playlist parses,
+   every track source exists on disk, and the player metadata covers
+   every approved track.
+6. The configured model backends answer their non-rendering contract
+   routes (model-listing / health routes — checks that cost no GPU time).
+7. The runtime state files parse (job store, catalog JSONL) and no job is
+   stuck in a transitional state past a generous bound (a stuck job is a
+   WATCH — the GPU may legitimately be busy).
+8. Deployed CODE matches the release build (code files only — runtime
+   data, catalog, art, and the player export are excluded by design).
+9. Counts only move up: a drop in any tracked count is a cliff to verify
+   as intentional; growth is reported as activity and never filed.
+10. The public surfaces hold: the separately-hosted static station page
+    serves the same approved tracks in the same order, the noindex/robots
+    posture is intact, and the public proxy does not bypass the desk auth
+    gate.
+
+The two approval-gated surfaces are the fixed 7-track station playlist
+and the separately-hosted static station page (17of12.tech); everything
+else in the live deployment is expected to move. Audits of the live
+deployment are **read-only, zero-GPU-cost, and never restart the
+service**: no job submission, no rendering, no roster setup, no export —
+a read-only audit that spends GPU time or touches state is defective,
+not thorough.
+
 ## 1. Naming
 
 - Python: files snake_case, one file per process/area under `webapp/`;
