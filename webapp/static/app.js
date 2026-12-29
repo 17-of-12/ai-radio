@@ -11,11 +11,10 @@ const state = {
   jobs: [], pollTimer: null,
   radio: { ids: [], missing: [], exporting: false },
   activeTab: 'roster', pendingJob: null, coverFilter: 'all',
-  radioFrameLoaded: false, radioDirty: false,
+  radioDirty: false,
   // curation: the finished-music library (GET /api/library), the add-picker
-  // modal, and the deferred-export-then-reload guard
+  // modal, and the deferred playlist re-apply guard (radioApplying)
   library: [], librarySig: '', pickerOpen: false, radioApplying: false,
-  radioDragging: false, radioDragEndAt: 0, radioReorderAt: 0,
   captionEdited: false,
   lyricsEdited: false,
   audioRestored: false,
@@ -23,6 +22,10 @@ const state = {
   setup: null, setupTimer: null, setupFlash: false, setupFlashTimer: null,
   lastSetupArt: 0, nTracks: 0, nArt: 0,
 };
+
+/* The player bundle inline in this page ignores its keyboard shortcuts
+   unless the Radio tab is the active one (switchTab keeps it in sync). */
+window.RADIO_TAB_ACTIVE = false;
 
 /* ---------------------------------------------------------------- utils */
 
@@ -566,7 +569,7 @@ async function writeLyrics() {
     const d = await api('/api/fusion/lyrics', {
       method: 'POST', body: JSON.stringify({
         a: state.curA, b: state.curB, lead: state.lead,
-        duration_sec: parseInt($('#duration').value, 10),
+        duration_sec: parseInt($('#dur-input').value, 10),
         caption: $('#caption').value.trim(), force_llm: true,
       }) });
     setLyricsAuto(d.lyrics);
@@ -718,9 +721,9 @@ async function pollJobs() {
     try { await loadLibrary(); } catch { /* library refresh is best-effort */ }
   }
   if (state.activeTab === 'library') loadRadio();
-  // deferred apply: a publish while the player was playing keeps radioDirty;
-  // once playback stops the poll reloads the frame with the fresh export
-  if (state.activeTab === 'radio' && state.radioDirty) ensureRadioFrame();
+  // deferred apply: a publish or reorder while radioDirty keeps the inline
+  // player in sync — the poll applies the fresh export in place
+  if (state.activeTab === 'radio' && state.radioDirty) applyRadioUpdate();
   if (state.pendingJob) {
     const j = state.jobs.find(x => x.id === state.pendingJob);
     if (j) { openJobModal(j); state.pendingJob = null; }
@@ -984,88 +987,48 @@ function renderCoverResults() {
 
 let libSig = '';
 
-const RADIO_RELOAD_QUIET_MS = 1200;
-function radioReloadBusy() {
-  return !!state.radioDragging ||
-    (Date.now() - Math.max(state.radioReorderAt || 0, state.radioDragEndAt || 0) < RADIO_RELOAD_QUIET_MS);
+/* playlist.js is `window.FUSION_PLAYLIST = [...];` — parse the JSON body. */
+function parsePlaylistJs(text) {
+  const i = text.indexOf('=');
+  if (i < 0) return [];
+  const body = text.slice(i + 1).trim().replace(/;\s*$/, '');
+  return JSON.parse(body);
 }
 
-/* Snapshot of what the framed player is doing, so a reload can resume it.
-   jid comes from the row's data-job-id (set by player-info.js in manage
-   mode); null when nothing is loaded or no job id can be resolved. */
-function radioFramePlayback() {
+async function fetchRadioEntries() {
+  const r = await fetch('/radio/playlist.js?t=' + Date.now(), { cache: 'no-store' });
+  return parsePlaylistJs(await r.text());
+}
+
+/* Apply an already-exported station to the live inline player without reloading. */
+async function syncRadioPlayer() {
+  if (state.radioApplying) return;
+  state.radioApplying = true;
   try {
-    const f = $('#radio-frame');
-    const d = f && f.contentDocument;
-    const w = f && f.contentWindow;
-    const a = d && d.querySelector('#audio');
-    if (!a) return null;
-    const src = a.getAttribute('src');
-    if (!src) return null;
-    const list = (w && w.FUSION_PLAYLIST) || [];
-    const rows = [...d.querySelectorAll('#rows .row')];
-    const abs = new URL(src, w.location.href).href;
-    let jid = '';
-    for (let i = 0; i < rows.length; i++) {
-      const e = list[i];
-      if (e && e.src && new URL(e.src, w.location.href).href === abs) {
-        jid = (rows[i].dataset && rows[i].dataset.jobId) || '';
-        break;
-      }
+    let d = null;
+    for (let i = 0; i < 120; i++) {
+      try { d = await api('/api/radio/playlist'); } catch { d = null; }
+      if (d && !d.exporting) break;
+      d = null;
+      await new Promise(r => setTimeout(r, 500));
     }
-    if (!jid) return null;
-    return {
-      jid, t: Number(a.currentTime) || 0,
-      playing: !a.paused && !a.ended,
-      volume: typeof a.volume === 'number' ? a.volume : 1,
-      muted: !!a.muted,
-      at: Date.now(),
-    };
-  } catch { return null; }
-}
-
-/* Swap the player iframe, first stashing the current track/position so the
-   reloaded player resumes in place (no confirm, no restart). */
-function swapRadioFrame() {
-  const pb = radioFramePlayback();
-  if (pb) { try { sessionStorage.setItem('airadio.resume', JSON.stringify(pb)); } catch { /* storage unavailable */ } }
-  $('#radio-frame').src = '/radio/?embed=1&t=' + Date.now();
-  state.radioDirty = false;
-}
-
-/* Radio tab: the /radio/ player page in an iframe. Load it the first time the
-   tab is opened; afterwards reload only when the published playlist changed
-   and the player is not currently playing. */
-function ensureRadioFrame() {
-  const f = $('#radio-frame');
-  if (!f) return;
-  if (!state.radioFrameLoaded) {
-    f.src = '/radio/?embed=1';
-    state.radioFrameLoaded = true;
+    if (!d) { toast('player export is still running'); return; }
+    const entries = await fetchRadioEntries();
+    if (window.FUSION_PLAYER && window.FUSION_PLAYER.setPlaylist)
+      window.FUSION_PLAYER.setPlaylist(entries);
     state.radioDirty = false;
-  } else if (state.radioDirty && !state.radioApplying && !radioReloadBusy()) {
-    swapRadioFrame();
+  } finally {
+    state.radioApplying = false;
   }
 }
 
-/* The iframe's messages (player-info.js): open a job in the modal, open the
-   add-from-library picker, remove a track from the player, or accept a new
-   player order. The source check keeps stray same-origin messages (other
-   iframes, console) out. */
-window.addEventListener('message', ev => {
-  if (ev.origin !== location.origin) return;
-  if (ev.source !== ($('#radio-frame') || {}).contentWindow) return;
-  onRadioFrameMessage(ev.data || {});
-});
-
-window.addEventListener('dragover', ev => { if (state.radioDragging && ev.preventDefault) ev.preventDefault(); });
-window.addEventListener('drop', ev => { if (state.radioDragging && ev.preventDefault) ev.preventDefault(); });
-
-async function onRadioFrameMessage(d) {
-  if (d.type === 'airadio:dragStart') { state.radioDragging = true; }
-  else if (d.type === 'airadio:dragEnd') { state.radioDragging = false; state.radioDragEndAt = Date.now(); }
-  else if (d.type === 'airadio:resumeBlocked') toast('player reloaded — press play to resume');
-  else if (d.type === 'airadio:openJob' && d.id) openJobById(d.id);
+/* The inline player's messages (player-info.js): open a job in the modal, open
+   the add-from-library picker, remove a track from the player, or accept a new
+   player order. The desk validates a reorder as a permutation of what it
+   already published — a forged or stale message can never add, drop or invent
+   a track. */
+async function handleRadioMessage(d) {
+  if (d.type === 'airadio:openJob' && d.id) openJobById(d.id);
   else if (d.type === 'airadio:browseLibrary') openLibraryPicker();
   else if (d.type === 'airadio:removeTrack' && typeof d.id === 'string') {
     if (!state.radio.ids.length) await loadRadio();
@@ -1078,12 +1041,11 @@ async function onRadioFrameMessage(d) {
     const ids = d.ids.map(String);
     if (!state.radio.ids.length) await loadRadio();
     const cur = state.radio.ids;
-    // the frame may only re-order what the desk already published — no adding,
+    // the player may only re-order what the desk already published — no adding,
     // no dropping, no inventing ids
     if (ids.length !== cur.length) return;
     if ([...ids].sort().join('\u0001') !== [...cur].sort().join('\u0001')) return;
     if (ids.every((id, i) => id === cur[i])) return;  // nothing moved
-    state.radioReorderAt = Date.now();
     try {
       await api('/api/radio/order', { method: 'POST', body: JSON.stringify({ ids }) });
       await loadRadio();
@@ -1093,6 +1055,8 @@ async function onRadioFrameMessage(d) {
     } catch (err) { toast('player update failed: ' + err.message); }
   }
 }
+
+window.AIRadio = { handle: handleRadioMessage };
 
 async function openJobById(id) {
   let j = state.jobs.find(x => x.id === id);
@@ -1259,36 +1223,14 @@ function renderPickerRows() {
 
 /* ------------------------------------------------- export-aware apply */
 
-/* Refresh the Radio tab's iframe with the freshly exported playlist. While
-   the export is still running (ffmpeg encodes the newly published tracks)
-   poll /api/radio/playlist until it settles, then swap the frame src. The
-   player resumes its current track after the reload. */
+/* Refresh the Radio tab's inline player with the freshly exported playlist:
+   while the export is still running (ffmpeg encodes the newly published
+   tracks) poll /api/radio/playlist until it settles, then apply the fresh
+   entries to the live player. The inline player updates in place — playback
+   continues, no reload. */
 async function applyRadioUpdate() {
   if (state.activeTab !== 'radio') return;
-  await waitExportThenReload();
-}
-
-async function waitExportThenReload() {
-  if (state.radioApplying) return;
-  state.radioApplying = true;
-  try {
-    for (let i = 0; i < 120; i++) {
-      let d = null;
-      try { d = await api('/api/radio/playlist'); } catch { /* offline — retry */ }
-      if (d && !d.exporting) {
-        if (!radioReloadBusy()) {
-          swapRadioFrame();
-          return;
-        }
-        await new Promise(r => setTimeout(r, 250));
-        continue;
-      }
-      await new Promise(r => setTimeout(r, 1000));
-    }
-    toast('player export is still running — the player will refresh when it finishes');
-  } finally {
-    state.radioApplying = false;
-  }
+  await syncRadioPlayer();
 }
 
 /* ------------------------------------------------------- playback memory */
@@ -1528,11 +1470,12 @@ function closeLightbox() {
 
 function switchTab(name) {
   state.activeTab = name;
+  window.RADIO_TAB_ACTIVE = (name === 'radio');
   $$('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
   $$('.tabpage').forEach(p => p.classList.toggle('hidden', p.id !== 'tab-' + name));
   if (name === 'queue') pollJobs();
   if (name === 'library') { pollJobs(); loadRadio(); loadLibrary(); }
-  if (name === 'radio') { ensureRadioFrame(); loadRadio(); }
+  if (name === 'radio') { loadRadio(); if (state.radioDirty) applyRadioUpdate(); }
   if (name === 'roster' && state.setup && !state.setup.running) loadSetup();
 }
 
@@ -1570,7 +1513,7 @@ function bindUI() {
   $('#suggest-btn').addEventListener('click', suggestCaption);
   $('#caption').addEventListener('input', () => { state.captionEdited = true; updateCaptionCount(); updateRenderEnabled(); });
 
-  $('#duration').addEventListener('input', e => {
+  $('#dur-input').addEventListener('input', e => {
     const d = parseInt(e.target.value, 10);
     $('#dur-val').textContent = d;
     const hint = $('#render-hint');
@@ -1578,7 +1521,7 @@ function bindUI() {
     else if (hint.textContent.startsWith('Long render')) hint.textContent = '';
   });
   $$('.preset').forEach(b => b.addEventListener('click', () => {
-    $('#duration').value = b.dataset.d;
+    $('#dur-input').value = b.dataset.d;
     $('#dur-val').textContent = b.dataset.d;
   }));
   $('#seed-dice').addEventListener('click', () => { $('#seed').value = Math.floor(Math.random() * 1e6); });
@@ -1597,7 +1540,7 @@ function bindUI() {
     const body = {
       caption: $('#caption').value.trim(),
       lyrics: $('#lyrics').value.trim(),
-      duration_sec: parseInt($('#duration').value, 10),
+      duration_sec: parseInt($('#dur-input').value, 10),
       seed: parseInt($('#seed').value, 10) || 42,
       steps: parseInt($('#steps').value, 10) || 15,
       label: $('#render-label').value.trim(),
@@ -1665,7 +1608,7 @@ function bindUI() {
         [ids[i], ids[to]] = [ids[to], ids[i]];
         await api('/api/radio/order', { method: 'POST', body: JSON.stringify({ ids }) });
         await loadRadio();
-        state.radioDirty = true;   // the Radio iframe refreshes on next open when idle
+        state.radioDirty = true;   // the poll applies the new order to the inline player when the Radio tab is open
       }
     } catch (err) { toast('player update failed: ' + err.message); }
   });

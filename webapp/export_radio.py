@@ -4,16 +4,21 @@
 """Export finished music jobs into the app copy of the radio player.
 
 Reads the job store (<data>/jobs.json) and writes, in <radio-dir>:
-  tracks/NN - Title-With-Dashes.mp3   (2-digit order, spaces -> dashes)
-  assets/covers/<job_id>.png          (the job's mashup cover, when it exists)
-  playlist.js                         window.FUSION_PLAYLIST = [...]
-  radio-info.json                     per-track metadata for the player overlay
+  tracks/<job_id> - Title-With-Dashes.mp3   (stable per-job name; spaces -> dashes)
+  assets/covers/<job_id>.png                (the job's mashup cover, when it exists)
+  playlist.js                               window.FUSION_PLAYLIST = [...]
+  radio-info.json                           per-track metadata for the player overlay
+
+Track filenames are stable and order-independent — they carry the job id, not
+the playlist position, so reordering the playlist never renames files the
+public player may be streaming. Order lives only in playlist.js and
+radio-info.json.
 
 Export is atomic and ordered: track/cover files are copied FIRST, then
 playlist.js and radio-info.json are rewritten via tmp + os.replace, so the
-page never sees a playlist entry whose files are missing. Re-running with a
-reordered list renumbers cleanly: every export re-copies all tracks and
-removes stale files (only the exporter's own "NN - *.mp3" track pattern and
+page never sees a playlist entry whose files are missing. Every export
+re-copies all tracks and removes stale files (only the exporter's own
+job-id-named and legacy order-prefixed "NN - *.mp3" track patterns and
 job-id-named covers are ever deleted; nothing else in the tree is touched).
 
 radio-info.json deliberately EXCLUDES private job fields: only src, job_id,
@@ -40,10 +45,11 @@ from radio_info import Resolver
 
 # the server's job id shape: %Y%m%d-%H%M%S- + 6 hex chars
 JOB_ID_RE = re.compile(r'^\d{8}-\d{6}-[0-9a-f]{6}$')
-# the exporter's own track files: "01 - Title-With-Dashes.mp3" (2+ digits:
-# {index+1:02d} widens to 3 digits past 99 tracks and the cleanup must still
-# recognise the exporter's own files)
-TRACK_FILE_RE = re.compile(r'^\d{2,} - .+\.mp3$')
+# the exporter's own track files: "<job_id> - Title-With-Dashes.mp3"
+TRACK_FILE_RE = re.compile(r'^\d{8}-\d{6}-[0-9a-f]{6} - .+\.mp3$')
+# legacy order-prefixed names from older exports ("01 - Title.mp3"): still
+# cleaned up so re-running the exporter removes files it no longer produces
+LEGACY_TRACK_FILE_RE = re.compile(r'^\d{2,} - .+\.mp3$')
 # characters that cannot appear in a track filename
 _UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
@@ -60,9 +66,11 @@ def job_title(job: dict) -> str:
     return t or 'untitled'
 
 
-def track_filename(job: dict, index: int) -> str:
+def track_filename(job: dict, index: int = 0) -> str:
+    # stable and order-independent: the job id, not the playlist position.
+    # `index` is kept for call-site compatibility and deliberately ignored.
     t = _UNSAFE.sub('', job_title(job)).replace(' ', '-').strip('-')
-    return f'{index + 1:02d} - {t or "untitled"}.mp3'
+    return f'{job["id"]} - {t or "untitled"}.mp3'
 
 
 def _load_jobs(data_dir: str) -> dict:
@@ -195,7 +203,8 @@ def export(job_ids, data_dir: str, catalog_dir: str, radio_dir: str) -> dict:
     # ---- remove stale exported files (only the exporter's own patterns)
     for fn in os.listdir(tracks_dir):
         p = os.path.join(tracks_dir, fn)
-        if os.path.isfile(p) and TRACK_FILE_RE.match(fn) and fn not in current_files:
+        if os.path.isfile(p) and fn not in current_files \
+                and (TRACK_FILE_RE.match(fn) or LEGACY_TRACK_FILE_RE.match(fn)):
             os.remove(p)
     for fn in os.listdir(covers_dir):
         stem, ext = os.path.splitext(fn)

@@ -21,7 +21,7 @@
  *   L. manage-mode drag reorder: grip, row job ids, DnD sequence, keyboard
  *   M. manage-mode drag fixes: dragStart/dragEnd desk feedback, drop side
  *      recomputed from the drop event, edge auto-scroll, #rows scroll persist
- *   N. queue summary (track count + total runtime) and resume playback
+ *   N. queue summary (track count + total runtime)
  *      after a desk reload (position/volume/state from sessionStorage)
  *
  * Data source — never a hardcoded host path:
@@ -657,12 +657,14 @@ function makeRow(coverSrc) {
 /* ---------- environment: fresh globals + fresh module require ---------- */
 function freshEnv({ search = '', playlist, jsonInfo, failFetch = false, radioDesk = false, buildRows = true,
                     embedded = false, parent = null, sessionStorage = null, raf = false,
-                    innerHeight = 0, getComputedStyle = null, audio = false, audioReadyState = 1 } = {}) {
+                    innerHeight = 0, getComputedStyle = null, audio = false, audioReadyState = 1,
+                    inline = false } = {}) {
   delete require.cache[MODULE];
   const doc = makeDocument();
   const rowsEl = el('div'); rowsEl.setAttribute('id', 'rows');
   doc.body.appendChild(rowsEl);
-  /* record which row's .track click() fires (resume playback), by row index */
+  /* record which row's .track click() fires, by row index (kept from the
+     removed resume-playback tests; harmless for the rest) */
   const trackClicks = [];
   if (buildRows && playlist) {
     playlist.forEach((e, i) => {
@@ -672,8 +674,8 @@ function freshEnv({ search = '', playlist, jsonInfo, failFetch = false, radioDes
       rowsEl.appendChild(row);
     });
   }
-  /* optional fake #audio element for resume-playback tests: play()/pause()
-     count calls, fireAudio() dispatches a DOM event (e.g. loadedmetadata) */
+  /* optional fake #audio element (kept from the removed resume-playback
+     tests): play()/pause() count calls, fireAudio() dispatches a DOM event */
   let audioEl = null;
   if (audio) {
     audioEl = el('audio');
@@ -702,6 +704,12 @@ function freshEnv({ search = '', playlist, jsonInfo, failFetch = false, radioDes
     window.top = {};
   }
   if (parent) window.parent = parent;
+  if (inline) {
+    /* the bundle runs inline in the desk page: manage mode without an iframe,
+       and every message goes to window.AIRadio.handle (the desk SPA) */
+    window.RADIO_INLINE = true;
+    window.AIRadio = { msgs: [], handle(m) { this.msgs.push(m); } };
+  }
   const location = { search };
   let obs = null;
   class MutationObserver {
@@ -1037,6 +1045,94 @@ function decoratedRows(rowsEl) {
     check('empty playlist in the desk: slot rendered, empty copy shown',
       !!env3.doc.body.querySelector('#desk-add')
       && env3.doc.body.querySelector('#desk-add-empty').hidden === false);
+    const env4 = freshEnv({ playlist, jsonInfo: infoDoc, inline: true, search: '?local' });
+    await sleep(30);
+    check('inline + ?local: no slot, no manage chrome',
+      !env4.doc.body.querySelector('#desk-add')
+      && !(env4.doc.documentElement.className || '').includes('desk-manage')
+      && env4.rowsEl.querySelectorAll('.rm-btn').length === 0);
+  }
+
+  /* ---- J2. inline mode: the player runs inline in the desk page and every
+            manage message routes through window.AIRadio.handle ---- */
+  console.log('\nJ2. manage mode (inline: RADIO_INLINE, messages via AIRadio.handle)');
+  {
+    const jobOf = new Map(infoDoc.tracks.map((t) => [norm(t.src), t.job_id]));
+    const orderIds = playlist.map((e) => jobOf.get(norm(e.src)));
+    const idOrder = (rowsEl) => rowsEl.querySelectorAll('.row').map((r) => r.dataset.jobId);
+    const moved = (from, to, after) => {
+      const rest = orderIds.filter((_, i) => i !== from);
+      const at = rest.indexOf(orderIds[to]);
+      const cut = after ? at + 1 : at;
+      return [...rest.slice(0, cut), orderIds[from], ...rest.slice(cut)];
+    };
+    const stubRects = (rowsEl) => rowsEl.querySelectorAll('.row').forEach((r, i) => {
+      r.getBoundingClientRect = () => ({ top: i * 40, bottom: i * 40 + 40, height: 40 });
+    });
+    /* RADIO_DESK is only needed so the dialog renders the "open in fusion
+       desk" link; inline manage mode does not require it. A parent stub is
+       installed to prove the postMessage fallback is never taken inline. */
+    const posted = [];
+    const env = freshEnv({ playlist, jsonInfo: infoDoc, radioDesk: true, inline: true,
+      parent: { postMessage: (m) => posted.push(m) } });
+    await sleep(30);
+    check('inline: html.desk-manage added without an iframe',
+      (env.doc.documentElement.className || '').split(/\s+/).includes('desk-manage'));
+    const slot = env.doc.body.querySelector('#desk-add');
+    check('inline: #desk-add slot rendered', !!slot);
+    const msgs = () => env.window.AIRadio.msgs;
+    slot.dispatch('click', {});
+    check('inline: slot click routes airadio:browseLibrary through AIRadio.handle',
+      msgs().length === 1 && msgs()[0].type === 'airadio:browseLibrary');
+    const rows = env.rowsEl.querySelectorAll('.row');
+    let okGrip = true, okRm = true;
+    rows.forEach((row, i) => {
+      if (!row.querySelector('.drag-btn') || row.dataset.jobId !== orderIds[i]) okGrip = false;
+      const rm = row.querySelector('.rm-btn');
+      if (!rm || row.children[4] !== rm) okRm = false;
+    });
+    check('inline: all rows carry grip + jobId and rm in order track,grip,info,dl,rm',
+      okGrip && okRm);
+    rows[0].querySelector('.rm-btn').dispatch('click', {});
+    check('inline: rm-btn click routes airadio:removeTrack with the row job_id',
+      msgs().length === 2 && msgs()[1].type === 'airadio:removeTrack'
+      && msgs()[1].id === infoDoc.tracks[0].job_id);
+    /* open-job: open the dialog for a track with a job id, then "click" the
+       desk link (the fake DOM stores innerHTML as a string — a stub target
+       whose closest() matches .ti-desk is enough to drive the handler) */
+    const withJob = rows.find((r) => r.dataset.jobId);
+    withJob.querySelector('.info-btn').dispatch('click', {});
+    const dlg = env.doc.body.querySelector('#track-info');
+    check('inline: dialog open + desk link rendered',
+      !!dlg && dlg.open === true && dlg.innerHTML.includes('Open in fusion desk'));
+    let prevented = 0;
+    dlg.dispatch('click', {
+      target: { closest: (sel) => (sel === '.ti-desk' ? { className: 'ti-desk' } : null) },
+      preventDefault: () => { prevented++; },
+    });
+    check('inline: desk link routes airadio:openJob with the job id and closes the dialog',
+      msgs().length === 3 && msgs()[2].type === 'airadio:openJob'
+      && msgs()[2].id === withJob.dataset.jobId
+      && prevented === 1 && dlg.open === false,
+      JSON.stringify(msgs()));
+    /* reorder: drag row 0 and drop it after row 2 — the ids post in the new
+       DOM order through AIRadio.handle */
+    stubRects(env.rowsEl);
+    const dt = { effectAllowed: '', data: {}, setData(k, v) { this.data[k] = v; } };
+    const grip = (i) => rows[i].querySelector('.drag-btn');
+    env.rowsEl.dispatch('dragstart', { target: grip(0), dataTransfer: dt });
+    check('inline: dragstart routes airadio:dragStart',
+      msgs().some((m) => m.type === 'airadio:dragStart'));
+    env.rowsEl.dispatch('dragover', { target: rows[2], clientY: 2 * 40 + 35 });
+    env.rowsEl.dispatch('drop', { target: rows[2], clientY: 2 * 40 + 35, preventDefault: () => {} });
+    const afterDrop = moved(0, 2, true);
+    const reorders = msgs().filter((m) => m.type === 'airadio:reorderTracks');
+    check('inline: drop routes one airadio:reorderTracks with the new id order',
+      reorders.length === 1 && reorders[0].ids.join('\u0001') === afterDrop.join('\u0001')
+      && idOrder(env.rowsEl).join('\u0001') === afterDrop.join('\u0001'),
+      JSON.stringify(msgs()));
+    check('inline: parent.postMessage never used (AIRadio.handle takes every message)',
+      posted.length === 0, JSON.stringify(posted));
   }
 
   /* ---- L. manage-mode drag reorder: grip, DnD sequence, keyboard ---- */
@@ -1471,10 +1567,9 @@ function decoratedRows(rowsEl) {
       h2.env.rowsEl.scrollTop === 77, String(h2.env.rowsEl.scrollTop));
   }
 
-  /* ---- N. queue summary + resume playback after a desk reload ---- */
-  console.log('\nN. queue summary and resume playback');
+  /* ---- N. queue summary ---- */
+  console.log('\nN. queue summary');
   {
-    const jobOf = new Map(infoDoc.tracks.map((t) => [norm(t.src), t.job_id]));
     /* the .queue-head the summary lands in: #playlist-heading + our span */
     const mkHead = (env) => {
       const head = el('div'); head.className = 'queue-head';
@@ -1532,60 +1627,6 @@ function decoratedRows(rowsEl) {
     check('summary: 3 entries without duration → "3 tracks" (no runtime)',
       summary(s3) && summary(s3).textContent === '3 tracks',
       summary(s3) && summary(s3).textContent);
-
-    /* -- 5. resume playing=true: row clicked, volume/muted restored, seek +
-          play once metadata lands, key consumed -- */
-    const jid = jobOf.get(norm(playlist[1].src));
-    const mkResumeEnv = (override) => freshEnv(Object.assign({
-      playlist, jsonInfo: infoDoc, radioDesk: true, embedded: true,
-      parent: { postMessage: () => {} }, audio: true, audioReadyState: 0,
-      sessionStorage: { 'airadio.resume': JSON.stringify(Object.assign({
-        jid, t: 42, playing: true, volume: 0.4, muted: true, at: Date.now()
-      }, override || {})) }
-    }));
-    const r5 = mkResumeEnv();
-    await sleep(30);
-    check('resume: the matching row\u2019s .track was clicked (row index 1)',
-      r5.trackClicks.length === 1 && r5.trackClicks[0] === 1, JSON.stringify(r5.trackClicks));
-    check('resume: audio.volume restored to 0.4 and muted',
-      r5.audio && r5.audio.volume === 0.4 && r5.audio.muted === true,
-      r5.audio ? String(r5.audio.volume) + '/' + String(r5.audio.muted) : 'no audio');
-    check('resume: nothing applied before loadedmetadata (readyState 0)',
-      r5.audio && r5.audio.currentTime === 0 && r5.audio.playCalls === 0);
-    r5.fireAudio('loadedmetadata');
-    check('resume: loadedmetadata seeks to t=42 and calls play() once',
-      r5.audio && r5.audio.currentTime === 42 && r5.audio.playCalls === 1,
-      r5.audio ? String(r5.audio.currentTime) + '/' + String(r5.audio.playCalls) : 'no audio');
-    check('resume: airadio.resume key removed after take',
-      r5.sessionStorage && r5.sessionStorage.getItem('airadio.resume') === null);
-
-    /* -- 6. playing=false: pause(), no play(), position still restored -- */
-    const r6 = mkResumeEnv({ playing: false });
-    await sleep(30);
-    r6.fireAudio('loadedmetadata');
-    check('resume playing=false: pause() called, play() not, currentTime still 42',
-      r6.audio && r6.audio.pauseCalls === 1 && r6.audio.playCalls === 0
-      && r6.audio.currentTime === 42,
-      r6.audio ? `pause=${r6.audio.pauseCalls} play=${r6.audio.playCalls} t=${r6.audio.currentTime}` : 'no audio');
-
-    /* -- 7. stale entry (> 30 s old): rejected, but the key is consumed -- */
-    const r7 = mkResumeEnv({ at: Date.now() - 60000 });
-    await sleep(30);
-    check('stale resume: no row clicked, no play/pause',
-      r7.trackClicks.length === 0 && r7.audio && r7.audio.playCalls === 0
-      && r7.audio.pauseCalls === 0);
-    check('stale resume: key still removed',
-      r7.sessionStorage && r7.sessionStorage.getItem('airadio.resume') === null);
-
-    /* -- 8. malformed JSON: no throw, key consumed, nothing restored -- */
-    const r8 = freshEnv({ playlist, jsonInfo: infoDoc, radioDesk: true, embedded: true,
-      parent: { postMessage: () => {} }, audio: true, audioReadyState: 0,
-      sessionStorage: { 'airadio.resume': '{not json' } });
-    let threw = false;
-    await sleep(30);
-    check('malformed resume JSON: no throw, no row clicked, key removed',
-      !threw && r8.trackClicks.length === 0
-      && r8.sessionStorage && r8.sessionStorage.getItem('airadio.resume') === null);
   }
 
   console.log(`\n${passed} passed, ${failed} failed`);

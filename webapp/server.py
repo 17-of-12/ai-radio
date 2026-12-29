@@ -1681,13 +1681,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(204, b'', 'image/x-icon')
         # The login surface must be reachable unauthenticated, or first-time
         # visitors get a 401 JSON instead of the login page (fixed 2026-12-19).
-        if p in ('/', '/index.html', '/app.js', '/style.css'):
+        if p in ('/', '/index.html', '/app.js', '/style.css', '/radio-inline.css'):
             name = 'index.html' if p == '/' else p[1:]
             full = os.path.join(HERE, 'static', name)
             if os.path.isfile(full):
                 ctype = {'index.html': 'text/html; charset=utf-8',
                          'app.js': 'application/javascript',
-                         'style.css': 'text/css'}[name]
+                         'style.css': 'text/css',
+                         'radio-inline.css': 'text/css; charset=utf-8'}[name]
                 return self._file(full, ctype, cache='no-cache')
         # The app copy of the player: public by default (RADIO_PUBLIC), auth
         # gate applies when RADIO_PUBLIC is falsy. Served from RADIO_DIR only.

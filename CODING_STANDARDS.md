@@ -29,9 +29,29 @@ deployment specifics; this file references it by name only.
   player-info.css`), never the generated files. `playlist.js` and
   `radio-info.json` are rebuilt by the export worker; hand-editing them is
   drift that the next export silently rewrites.
-- **Leave `webapp/radio/assets/radio.js` alone.** It is a minified
-  third-party bundle (the player's core, including the Three.js visualizer
-  page). It is tracked for the export, not for editing.
+- **`webapp/radio/assets/radio.js` is vendored, with one marked integration
+  patch.** It is a minified third-party bundle (the player's core, including
+  the Three.js visualizer). Do not reformat, re-minify, or edit it beyond
+  the AI-radio integration block (search for `window.FUSION_PLAYER`, `_rb=`
+  and `window.RADIO_INLINE`): it exposes `FUSION_PLAYER.setPlaylist()` for
+  in-place queue updates and gates base-URL/keyboard/title/body-class
+  changes on `window.RADIO_INLINE` / `window.RADIO_BASE`, which the
+  standalone `/radio/` page leaves unset — any change must keep the
+  standalone page byte-for-byte behaved the same.
+- **The desk hosts the player inline, not in an iframe.** `static/index.html`
+  contains the player markup in `#radio-root` and loads `/radio/playlist.js`,
+  `/radio/assets/radio.js`, `/radio/player-info.js` before `app.js`. After a
+  station mutation the desk re-exports, fetches `playlist.js`, and calls
+  `FUSION_PLAYER.setPlaylist(entries)` — playback is never interrupted by a
+  reload. Desk-side player CSS is GENERATED: run
+  `python3 webapp/scope_player_css.py` after any change to
+  `webapp/radio/assets/style.css` or `webapp/radio/player-info.css`; never
+  hand-edit `static/radio-inline.css`.
+- **Exported track filenames are stable.** `export_radio.py` writes
+  `tracks/<job_id> - <slug>.mp3`; order lives only in `playlist.js` and
+  `radio-info.json`. Reordering or inserting must never rename an existing
+  track file (that would break listeners mid-song and force restarts).
+  Legacy order-named `NN - Title.mp3` files are cleaned up on export.
 - **The station playlist is operator-approved.** The exported playlist is a
   fixed, ordered, operator-approved list. No code path may add, remove, or
   reorder tracks in it automatically; publishing a track is a human action
@@ -63,9 +83,11 @@ The ten invariants of the live deployment:
    artists (a floor, never a ceiling — the count grows with use), the
    deterministic fusion draft for the README pair is nonempty, the job
    list parses, and the radio playlist endpoint answers.
-4. The station playlist is the operator-approved list, exactly and in
-   order (see the ground rules; the approved ids live in the private
-   runbook, never in this file).
+4. The approval-gated player content is the PUBLIC 17of12.tech/radio
+   static page (the curated 7-track list, pinned in the nightly scan);
+   the live desk station playlist is operator-owned — freely curated,
+   reported as activity, never pinned, never filed (including count
+   drops).
 5. The exported player is self-consistent: the generated playlist parses,
    every track source exists on disk, and the player metadata covers
    every approved track.
@@ -83,13 +105,15 @@ The ten invariants of the live deployment:
     posture is intact, and the public proxy does not bypass the desk auth
     gate.
 
-The two approval-gated surfaces are the fixed 7-track station playlist
-and the separately-hosted static station page (17of12.tech); everything
-else in the live deployment is expected to move. Audits of the live
-deployment are **read-only, zero-GPU-cost, and never restart the
-service**: no job submission, no rendering, no roster setup, no export —
-a read-only audit that spends GPU time or touches state is defective,
-not thorough.
+The PUBLIC 17of12.tech/radio static page (the curated 7-track list) is
+the only approval-gated player content. The live desk station playlist
+is operator-owned and freely curated — auditors and agents must report
+it as activity, never pin it, and never file a finding for changes to
+it. Everything else in the live deployment is expected to move. Audits
+of the live deployment are **read-only, zero-GPU-cost, and never restart
+the service**: no job submission, no rendering, no roster setup, no
+export — a read-only audit that spends GPU time or touches state is
+defective, not thorough.
 
 ## 1. Naming
 
