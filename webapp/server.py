@@ -1871,6 +1871,16 @@ class Handler(BaseHTTPRequestHandler):
         cache = 'public, max-age=86400' if ext in ('.mp3', '.png', '.jpg', '.woff2', '.svg') else 'no-cache'
         return self._file(full, ct, cache=cache)
 
+    # -- HEAD
+    # Alias of do_GET: same routing, same status/headers, no body. Python's
+    # http.server answers 501 "Unsupported method" to HEAD unless a do_HEAD
+    # exists, so HEAD-based probes (curl -I, uptime monitors, link checkers)
+    # misread the healthy desk as a 5xx error. The _send/_file helpers already
+    # skip the body write when self.command == 'HEAD' (the guards below), so
+    # the alias needs no body suppression of its own. The /radio 302 sends
+    # Content-Length: 0 and no body, which is valid for HEAD as well.
+    do_HEAD = do_GET
+
     # -- POST
     def do_POST(self):
         p = urllib.parse.urlsplit(self.path).path

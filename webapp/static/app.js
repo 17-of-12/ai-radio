@@ -15,6 +15,7 @@ const state = {
   // curation: the finished-music library (GET /api/library), the add-picker
   // modal, and the deferred-export-then-reload guard
   library: [], librarySig: '', pickerOpen: false, radioApplying: false,
+  radioDragging: false, radioDragEndAt: 0, radioReorderAt: 0,
   captionEdited: false,
   lyricsEdited: false,
   audioRestored: false,
@@ -983,6 +984,12 @@ function renderCoverResults() {
 
 let libSig = '';
 
+const RADIO_RELOAD_QUIET_MS = 1200;
+function radioReloadBusy() {
+  return !!state.radioDragging ||
+    (Date.now() - Math.max(state.radioReorderAt || 0, state.radioDragEndAt || 0) < RADIO_RELOAD_QUIET_MS);
+}
+
 /* Is the embedded player currently playing? The frame's <audio> is same-origin
    (same static server), so contentDocument is reachable; cross-frame access
    from an about:blank load throws, which means "not playing". */
@@ -1004,7 +1011,7 @@ function ensureRadioFrame() {
     f.src = '/radio/?embed=1';
     state.radioFrameLoaded = true;
     state.radioDirty = false;
-  } else if (state.radioDirty && !radioFramePlaying()) {
+  } else if (state.radioDirty && !radioFramePlaying() && !state.radioApplying && !radioReloadBusy()) {
     f.src = '/radio/?embed=1&t=' + Date.now();
     state.radioDirty = false;
   }
@@ -1020,8 +1027,13 @@ window.addEventListener('message', ev => {
   onRadioFrameMessage(ev.data || {});
 });
 
+window.addEventListener('dragover', ev => { if (state.radioDragging && ev.preventDefault) ev.preventDefault(); });
+window.addEventListener('drop', ev => { if (state.radioDragging && ev.preventDefault) ev.preventDefault(); });
+
 async function onRadioFrameMessage(d) {
-  if (d.type === 'airadio:openJob' && d.id) openJobById(d.id);
+  if (d.type === 'airadio:dragStart') { state.radioDragging = true; }
+  else if (d.type === 'airadio:dragEnd') { state.radioDragging = false; state.radioDragEndAt = Date.now(); }
+  else if (d.type === 'airadio:openJob' && d.id) openJobById(d.id);
   else if (d.type === 'airadio:browseLibrary') openLibraryPicker();
   else if (d.type === 'airadio:removeTrack' && typeof d.id === 'string') {
     if (!state.radio.ids.length) await loadRadio();
@@ -1039,6 +1051,7 @@ async function onRadioFrameMessage(d) {
     if (ids.length !== cur.length) return;
     if ([...ids].sort().join('\u0001') !== [...cur].sort().join('\u0001')) return;
     if (ids.every((id, i) => id === cur[i])) return;  // nothing moved
+    state.radioReorderAt = Date.now();
     try {
       await api('/api/radio/order', { method: 'POST', body: JSON.stringify({ ids }) });
       await loadRadio();
@@ -1237,9 +1250,13 @@ async function waitExportThenReload() {
       let d = null;
       try { d = await api('/api/radio/playlist'); } catch { /* offline — retry */ }
       if (d && !d.exporting) {
-        $('#radio-frame').src = '/radio/?embed=1&t=' + Date.now();
-        state.radioDirty = false;
-        return;
+        if (!radioReloadBusy()) {
+          $('#radio-frame').src = '/radio/?embed=1&t=' + Date.now();
+          state.radioDirty = false;
+          return;
+        }
+        await new Promise(r => setTimeout(r, 250));
+        continue;
       }
       await new Promise(r => setTimeout(r, 1000));
     }

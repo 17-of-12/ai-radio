@@ -325,6 +325,14 @@
   var dragOrder = null;    /* its id order before the move, for the diff */
   var dropAfter = false;   /* the current drop marker's side */
   var dndWired = false;
+  var dragActive = false;  /* a pointer drag (not a keyboard move) is in flight */
+  var dragLastY = null;    /* last dragover clientY, fed to the auto-scroll loop */
+  var scrollGen = 0;       /* auto-scroll generation; bumping it retires stale loops */
+  var scrollTimer = null;  /* setInterval fallback handle when rAF is unavailable */
+  var scrollRunning = false;
+  var SCROLL_EDGE = 56;    /* px band around the scroller edges that scrolls */
+  var SCROLL_MAX = 18;     /* px per tick at full depth */
+  var SCROLL_KEY = 'airadio.rowsScroll';
 
   function rowsHost() {
     return document.querySelector ? document.querySelector('#rows') : null;
@@ -351,7 +359,111 @@
     }
   }
 
+  /* ---- drag auto-scroll ----
+     While a pointer drag is in flight, dragging near the top or bottom edge
+     of the scroller scrolls it — the pointer cannot leave the window, so the
+     list has to move under it. The loop runs on requestAnimationFrame with a
+     setInterval fallback; scrollGen retires stale loops. Every browser access
+     is guarded so the Node harness cannot throw. */
+  function docScroller() {
+    return document.scrollingElement || document.documentElement;
+  }
+
+  function isScrollBox(node) {
+    if (!node) return false;
+    var cs = null;
+    try {
+      if (typeof window.getComputedStyle !== 'function') return false;
+      cs = window.getComputedStyle(node);
+    } catch (err) { return false; }
+    if (!cs) return false;
+    if (cs.overflowY !== 'auto' && cs.overflowY !== 'scroll') return false;
+    return node.scrollHeight > node.clientHeight;
+  }
+
+  function scrollTarget() {
+    var rowsEl = rowsHost();
+    if (rowsEl && isScrollBox(rowsEl)) return rowsEl;
+    var node = rowsEl && rowsEl.parentNode ? rowsEl.parentNode : null;
+    while (node) {
+      if (typeof node.nodeType !== 'number') break;   /* not a DOM node */
+      if (isScrollBox(node)) return node;
+      node = node.parentNode;
+    }
+    return docScroller();
+  }
+
+  function autoScrollStep(y) {
+    var target = scrollTarget();
+    if (!target) return true;
+    var top, bottom;
+    if (target === docScroller()) {
+      top = 0;
+      bottom = typeof window.innerHeight === 'number' ? window.innerHeight : 0;
+    } else {
+      var rect = target.getBoundingClientRect ? target.getBoundingClientRect() : null;
+      if (!rect) return true;
+      top = rect.top;
+      bottom = rect.bottom;
+    }
+    var delta = 0;
+    if (y >= top - SCROLL_EDGE && y < top + SCROLL_EDGE) {
+      delta = -(SCROLL_MAX * Math.min(1, (SCROLL_EDGE - (y - top)) / SCROLL_EDGE));
+    } else if (y > bottom - SCROLL_EDGE && y <= bottom + SCROLL_EDGE) {
+      delta = SCROLL_MAX * Math.min(1, (y - (bottom - SCROLL_EDGE)) / SCROLL_EDGE);
+    } else {
+      return false;   /* pointer outside both edge bands: the loop ends */
+    }
+    if (delta !== 0) {
+      var cur = typeof target.scrollTop === 'number' ? target.scrollTop : 0;
+      var next = cur + delta;
+      if (next < 0) next = 0;
+      if (typeof target.scrollHeight === 'number' && typeof target.clientHeight === 'number') {
+        var hi = target.scrollHeight - target.clientHeight;
+        if (hi > 0 && next > hi) next = hi;
+      }
+      target.scrollTop = next;
+    }
+    return true;
+  }
+
+  function stopAutoScroll() {
+    scrollGen++;
+    dragLastY = null;
+    if (scrollTimer != null) {
+      try { clearInterval(scrollTimer); } catch (err) { /* noop */ }
+      scrollTimer = null;
+    }
+    scrollRunning = false;
+  }
+
+  function startAutoScroll() {
+    if (scrollRunning || !dragRow || typeof dragLastY !== 'number') return;
+    scrollRunning = true;
+    var gen = scrollGen;
+    function tick() {
+      if (gen !== scrollGen) return;
+      if (!dragRow) { stopAutoScroll(); return; }
+      var cont = autoScrollStep(dragLastY);
+      if (!cont) { stopAutoScroll(); return; }
+      if (typeof window.requestAnimationFrame === 'function') schedule();
+    }
+    function schedule() {
+      if (typeof window.requestAnimationFrame === 'function') {
+        try {
+          window.requestAnimationFrame(function () { tick(); });
+          return;
+        } catch (err) { /* fall through to the timer */ }
+      }
+      if (typeof setInterval === 'function') {
+        scrollTimer = setInterval(function () { tick(); }, 16);
+      }
+    }
+    schedule();
+  }
+
   function clearDragState() {
+    stopAutoScroll();
     if (dragRow && dragRow.classList) dragRow.classList.remove('dragging');
     clearDropMarks();
     dragRow = null;
@@ -393,17 +505,24 @@
       if (e.dataTransfer) {
         e.dataTransfer.effectAllowed = 'move';
         e.dataTransfer.setData('text/plain', (row.dataset && row.dataset.jobId) || '');
+        if (e.dataTransfer.setDragImage) e.dataTransfer.setDragImage(row, 0, 0);
       }
     } catch (err) { /* some UAs refuse setData outside a real drag */ }
+    dragActive = true;
+    post({ type: 'airadio:dragStart' });
   }
 
   function onDragOver(e) {
     if (!dragRow) return;
     if (e && e.preventDefault) e.preventDefault();   /* no preventDefault, no drop */
+    if (e && typeof e.clientY === 'number') {
+      dragLastY = e.clientY;
+      startAutoScroll();
+    }
     var rowsEl = rowsHost();
     if (!rowsEl) return;
     var row = rowUnder(e, rowsEl);
-    if (!row) { clearDropMarks(); return; }
+    if (!row) { clearDropMarks(); dropAfter = false; return; }
     /* mark the side the pointer is over; the DOM only moves on drop */
     var rect = row.getBoundingClientRect ? row.getBoundingClientRect() : null;
     var after = !!rect && e && typeof e.clientY === 'number' &&
@@ -418,14 +537,78 @@
     if (!dragRow) return;
     var rowsEl = rowsHost();
     var row = rowsEl ? rowUnder(e, rowsEl) : null;
-    if (row) rowsEl.insertBefore(dragRow, dropAfter ? row.nextSibling : row);
+    if (!row) { commitReorder(); return; }  /* dropped off a row: nothing moves */
+    /* the drop's own clientY decides the side — the last dragover's flag can
+       be stale if the pointer moved between dragover and drop */
+    var rect = row.getBoundingClientRect ? row.getBoundingClientRect() : null;
+    var after = !!rect && e && typeof e.clientY === 'number' &&
+      e.clientY > rect.top + rect.height / 2;
+    rowsEl.insertBefore(dragRow, after ? row.nextSibling : row);
     commitReorder();
   }
 
-  function onDragEnd() {
+  function onDragEnd(e) {
+    /* No drop fired (browser suppressed it after an auto-scroll, or the
+       release landed off a row): resolve the row under the release point
+       from the dragend coordinates so the move still lands. When the drop
+       path already ran, dragRow is null and this is skipped. */
+    if (dragRow && e && typeof e.clientX === 'number' && typeof e.clientY === 'number' &&
+        typeof document.elementFromPoint === 'function') {
+      var rowsEl2 = rowsHost();
+      var under = null;
+      try { under = document.elementFromPoint(e.clientX, e.clientY); } catch (err) { under = null; }
+      var target = under && under.closest ? under.closest('.row') : null;
+      if (target && target !== dragRow && rowsEl2 && target.parentNode === rowsEl2) {
+        var rect = target.getBoundingClientRect ? target.getBoundingClientRect() : null;
+        var after = !!rect && e.clientY > rect.top + rect.height / 2;
+        rowsEl2.insertBefore(dragRow, after ? target.nextSibling : target);
+      }
+    }
     /* no drop landed (cancelled, or dropped outside): commit() diffs against
        the unchanged order and posts nothing, then clears the marks */
     commitReorder();
+    if (dragActive) {
+      dragActive = false;
+      post({ type: 'airadio:dragEnd' });
+    }
+  }
+
+  /* Document-level guards (capture): a pointer drag that leaves #rows keeps
+     feeding the auto-scroll loop (the bands above/below the list), and a drop
+     released outside #rows is prevented so the browser never navigates to the
+     drag payload. Wired once with the #rows listeners, manage mode only. */
+  function onDocDragOver(e) {
+    if (!dragRow) return;
+    if (e && e.preventDefault) e.preventDefault();
+    if (e && typeof e.clientY === 'number') {
+      dragLastY = e.clientY;
+      startAutoScroll();
+    }
+  }
+
+  function onDocDrop(e) {
+    if (dragRow && e && e.preventDefault) e.preventDefault();
+  }
+
+  /* #rows scroll position survives the desk's post-reorder iframe reload */
+  function onRowsScroll() {
+    try {
+      if (typeof sessionStorage !== 'undefined' && sessionStorage) {
+        sessionStorage.setItem(SCROLL_KEY, String(rowsHost().scrollTop));
+      }
+    } catch (err) { /* private mode / storage disabled */ }
+  }
+
+  function restoreRowsScroll() {
+    try {
+      if (typeof sessionStorage === 'undefined' || !sessionStorage) return;
+      var v = sessionStorage.getItem(SCROLL_KEY);
+      if (v == null) return;
+      var n = Number(v);
+      if (!isFinite(n)) return;
+      var rowsEl = rowsHost();
+      if (rowsEl) rowsEl.scrollTop = n;
+    } catch (err) { /* private mode / storage disabled */ }
   }
 
   /* Keyboard equivalent: focus a grip, ArrowUp/ArrowDown moves the row one
@@ -462,6 +645,11 @@
     rowsEl.addEventListener('drop', onDrop);
     rowsEl.addEventListener('dragend', onDragEnd);
     rowsEl.addEventListener('keydown', onKeyDown);
+    rowsEl.addEventListener('scroll', onRowsScroll, { passive: true });
+    if (document.addEventListener) {
+      document.addEventListener('dragover', onDocDragOver, true);
+      document.addEventListener('drop', onDocDrop, true);
+    }
   }
 
   /* Manage-mode chrome: the html class (drops the standalone empty-state and
@@ -493,6 +681,7 @@
   function init() {
     decorateRows();
     wireReorder();
+    if (manageMode()) restoreRowsScroll();
     var rowsEl = document.querySelector('#rows');
     if (rowsEl && typeof MutationObserver !== 'undefined') {
       /* childList on #rows only: fires on the bundle's replaceChildren() and
