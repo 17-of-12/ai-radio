@@ -987,16 +987,17 @@ function renderCoverResults() {
 
 let libSig = '';
 
-/* playlist.js is `window.FUSION_PLAYLIST = [...];` — parse the JSON body. */
+/* playlist.js is `window.FUSION_PLAYLIST = [...];` — parse the JSON body.
+   Find the assignment with a regex: header comments may contain '=' before it. */
 function parsePlaylistJs(text) {
-  const i = text.indexOf('=');
-  if (i < 0) return [];
-  const body = text.slice(i + 1).trim().replace(/;\s*$/, '');
-  return JSON.parse(body);
+  const m = /window\.FUSION_PLAYLIST\s*=\s*([\s\S]*?);?\s*$/.exec(text);
+  if (!m) return [];
+  return JSON.parse(m[1]);
 }
 
 async function fetchRadioEntries() {
   const r = await fetch('/radio/playlist.js?t=' + Date.now(), { cache: 'no-store' });
+  if (!r.ok) throw new Error('playlist.js: HTTP ' + r.status);
   return parsePlaylistJs(await r.text());
 }
 
@@ -1013,9 +1014,11 @@ async function syncRadioPlayer() {
       await new Promise(r => setTimeout(r, 500));
     }
     if (!d) { toast('player export is still running'); return; }
-    const entries = await fetchRadioEntries();
-    if (window.FUSION_PLAYER && window.FUSION_PLAYER.setPlaylist)
-      window.FUSION_PLAYER.setPlaylist(entries);
+    if (d.error) { toast('player export failed: ' + d.error); return; }
+    let entries;
+    try { entries = await fetchRadioEntries(); } catch { toast('player playlist could not be read'); return; }
+    if (!(window.FUSION_PLAYER && window.FUSION_PLAYER.setPlaylist)) { toast('player is not ready'); return; }
+    try { window.FUSION_PLAYER.setPlaylist(entries); } catch { toast('player playlist could not be applied'); return; }
     state.radioDirty = false;
   } finally {
     state.radioApplying = false;
@@ -1186,7 +1189,7 @@ async function onTrackListClick(e) {
 
 /* The single mutation path for the published player: toggle one job id. A
    no-op when membership already equals the request; otherwise publish (the
-   server toggles), re-read the playlist, and mark the frame dirty. */
+   server toggles), re-read the playlist, and mark the player dirty. */
 async function setPublished(id, want) {
   if (state.radio.ids.includes(id) === want) return;
   await api('/api/radio/publish', { method: 'POST', body: JSON.stringify({ id }) });
@@ -1227,10 +1230,11 @@ function renderPickerRows() {
    while the export is still running (ffmpeg encodes the newly published
    tracks) poll /api/radio/playlist until it settles, then apply the fresh
    entries to the live player. The inline player updates in place — playback
-   continues, no reload. */
+   continues, no reload. Total: every failure path toasts and resolves, so
+   fire-and-forget call sites never leak a rejection. */
 async function applyRadioUpdate() {
   if (state.activeTab !== 'radio') return;
-  await syncRadioPlayer();
+  try { await syncRadioPlayer(); } catch { /* syncRadioPlayer toasts internally */ }
 }
 
 /* ------------------------------------------------------- playback memory */
@@ -1474,7 +1478,7 @@ function switchTab(name) {
   $$('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
   $$('.tabpage').forEach(p => p.classList.toggle('hidden', p.id !== 'tab-' + name));
   if (name === 'queue') pollJobs();
-  if (name === 'library') { pollJobs(); loadRadio(); loadLibrary(); }
+  if (name === 'library') { pollJobs(); loadRadio(); loadLibrary().catch(() => {}); }
   if (name === 'radio') { loadRadio(); if (state.radioDirty) applyRadioUpdate(); }
   if (name === 'roster' && state.setup && !state.setup.running) loadSetup();
 }
@@ -1668,14 +1672,17 @@ function bindUI() {
   });
 
   // remember playback across page reloads (media events don't bubble → capture)
-  document.addEventListener('play', e => { if (e.target.tagName === 'AUDIO') savePlayback(e.target); }, true);
-  document.addEventListener('pause', e => { if (e.target.tagName === 'AUDIO') savePlayback(e.target); }, true);
+  // ignore the inline Radio-tab player: it isn't a job preview, and saving it
+  // into radio_playback would clobber the job-preview resume.
+  function isRadioAudio(t) { return !!(t && t.closest && t.closest('#radio-root')); }
+  document.addEventListener('play', e => { if (e.target.tagName === 'AUDIO' && !isRadioAudio(e.target)) savePlayback(e.target); }, true);
+  document.addEventListener('pause', e => { if (e.target.tagName === 'AUDIO' && !isRadioAudio(e.target)) savePlayback(e.target); }, true);
   document.addEventListener('ended', e => {
-    if (e.target.tagName !== 'AUDIO') return;
+    if (e.target.tagName !== 'AUDIO' || isRadioAudio(e.target)) return;
     try { localStorage.removeItem(PLAY_KEY); } catch { /* ignore */ }
   }, true);
   document.addEventListener('timeupdate', e => {
-    if (e.target.tagName !== 'AUDIO') return;
+    if (e.target.tagName !== 'AUDIO' || isRadioAudio(e.target)) return;
     const now = Date.now();
     if (now - playSaveAt > 1000) { playSaveAt = now; savePlayback(e.target); }
   }, true);

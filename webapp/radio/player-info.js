@@ -98,7 +98,12 @@
 
   function post(msg) {
     if (window.RADIO_INLINE && window.AIRadio && window.AIRadio.handle) {
-      window.AIRadio.handle(msg);
+      /* handle() may be async: swallow a late rejection so it can never
+         surface as an unhandled promise rejection in the desk page */
+      try {
+        var ret = window.AIRadio.handle(msg);
+        if (ret && ret.catch) ret.catch(function () {});
+      } catch (err) { /* ignore */ }
       return;
     }
     try { window.parent.postMessage(msg, location.origin); }
@@ -230,7 +235,14 @@
           t = t.parentNode;
         }
       });
-      document.body.appendChild(dlg);
+      /* Inline, the desk's scoped player CSS lives under #radio-root: mount
+         the dialog there so it inherits the page theme instead of the UA's
+         white <dialog>. Standalone keeps document.body. (Reuse above finds an
+         existing dialog via the dlg closure regardless of where it was
+         mounted; getElementById on #radio-root is the only lookup needed.) */
+      var mountRoot = (window.RADIO_INLINE && document.getElementById &&
+        document.getElementById('radio-root')) || document.body;
+      mountRoot.appendChild(dlg);
     }
     if (dlg.dataset) dlg.dataset.jobId = info.job_id || '';
     dlg.innerHTML = dialogHtml(entry, info);
@@ -245,7 +257,10 @@
     if (manage && info && info.job_id) {
       /* the reorder reads the ids back off the DOM rows, so each row carries
          its own job id; a row without one is skipped from the id list */
-      if (row.dataset) row.dataset.jobId = String(info.job_id);
+      if (row.dataset) {
+        row.dataset.jobId = String(info.job_id);
+        if (entry.src) row.dataset.src = String(entry.src);
+      }
       drag = document.createElement('button');
       drag.className = 'drag-btn';
       drag.setAttribute('type', 'button');
@@ -342,6 +357,10 @@
      #playlist-heading. It is rebuilt on every decoration pass (the bundle
      replaceChildren()s #rows), so it tracks playlist changes. */
   function ensureQueueSummary() {
+    /* the #desk-add empty hint follows the live playlist, not just build
+       time: it must clear when tracks are added and return when removed */
+    var hint = document.getElementById ? document.getElementById('desk-add-empty') : null;
+    if (hint) hint.hidden = !!(window.FUSION_PLAYLIST || []).length;
     var head = document.querySelector ? document.querySelector('.queue-head') : null;
     if (!head) return;
     var span = head.querySelector ? head.querySelector('#queue-summary') : null;
@@ -536,6 +555,13 @@
      message is posted — a cancelled drag ends up here too. */
   function commitReorder() {
     var rowsEl = rowsHost();
+    /* A re-render mid-drag (the bundle replaceChildren()s #rows) detaches
+       dragRow; re-inserting it into the fresh list would duplicate its job
+       id, so drop the stale drag instead of committing it. */
+    if (dragRow && (!rowsEl || dragRow.parentNode !== rowsEl)) {
+      clearDragState();
+      return;
+    }
     var ids = rowJobIds(rowsEl);
     var before = dragOrder;
     var same = !!before && before.length === ids.length && before.join('\u0001') === ids.join('\u0001');
@@ -596,6 +622,9 @@
     if (e && e.preventDefault) e.preventDefault();
     if (!dragRow) return;
     var rowsEl = rowsHost();
+    /* same stale-drag guard as commitReorder: never move a row that a
+       mid-drag re-render detached into the fresh list */
+    if (dragRow.parentNode !== rowsEl) { clearDragState(); return; }
     var row = rowsEl ? rowUnder(e, rowsEl) : null;
     if (!row) { commitReorder(); return; }  /* dropped off a row: nothing moves */
     /* the drop's own clientY decides the side — the last dragover's flag can
@@ -618,7 +647,8 @@
       var under = null;
       try { under = document.elementFromPoint(e.clientX, e.clientY); } catch (err) { under = null; }
       var target = under && under.closest ? under.closest('.row') : null;
-      if (target && target !== dragRow && rowsEl2 && target.parentNode === rowsEl2) {
+      if (target && target !== dragRow && rowsEl2 && target.parentNode === rowsEl2 &&
+          dragRow.parentNode === rowsEl2) {
         var rect = target.getBoundingClientRect ? target.getBoundingClientRect() : null;
         var after = !!rect && e.clientY > rect.top + rect.height / 2;
         rowsEl2.insertBefore(dragRow, after ? target.nextSibling : target);
@@ -650,7 +680,9 @@
     if (dragRow && e && e.preventDefault) e.preventDefault();
   }
 
-  /* #rows scroll position survives the desk's post-reorder iframe reload */
+  /* #rows scroll offset: persisted for a manual refresh. Harmless legacy —
+     the inline desk no longer reloads the page on reorder (only the old
+     ?embed iframe path did), so the restore below usually finds nothing. */
   function onRowsScroll() {
     try {
       if (typeof sessionStorage !== 'undefined' && sessionStorage) {
@@ -720,6 +752,10 @@
   function buildDeskManage() {
     var docEl = document.documentElement;
     if (docEl && docEl.classList) docEl.classList.add('desk-manage');
+    /* the desk's scoped player CSS also keys manage-mode rules off
+       #radio-root.desk-manage (html-level rules sit outside the inline scope) */
+    var root = document.getElementById && document.getElementById('radio-root');
+    if (root && root.classList) root.classList.add('desk-manage');
     var rowsEl = document.querySelector ? document.querySelector('#rows') : null;
     if (!rowsEl || !rowsEl.insertAdjacentElement) return;
     var slot = document.createElement('div');

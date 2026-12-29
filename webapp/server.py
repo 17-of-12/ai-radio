@@ -1142,7 +1142,7 @@ def ensure_mp3(jid, force=False):
 RADIO_PL_FILE = os.path.join(DATA, 'radio_playlist.json')
 RADIO_LOCK = threading.Lock()
 RADIO_EXPORT_LOCK = threading.Lock()
-RADIO_EXPORT = {'running': False, 'pending': set()}
+RADIO_EXPORT = {'running': False, 'pending': set(), 'error': None}
 _EXPORT_RADIO = None
 
 
@@ -1221,8 +1221,15 @@ def radio_schedule_export(ids=()):
                             print(f'radio export: ensure_mp3 {jid} failed: {e}', flush=True)
                 try:
                     er.export(ids, DATA, REPO, RADIO_DIR)
+                    with RADIO_EXPORT_LOCK:
+                        RADIO_EXPORT['error'] = None
                     print(f'radio export: {len(ids)} tracks published to {RADIO_DIR}', flush=True)
-                except Exception:
+                except Exception as e:
+                    # surface the failure to the desk: /api/radio/playlist
+                    # reports it so the player can toast instead of silently
+                    # applying a stale export.
+                    with RADIO_EXPORT_LOCK:
+                        RADIO_EXPORT['error'] = f'{type(e).__name__}: {e}'[:200]
                     traceback.print_exc()
         finally:
             # Exception path only: release the slot. Pending is kept (NOT
@@ -1723,7 +1730,8 @@ class Handler(BaseHTTPRequestHandler):
                 known = set(JOBS)
             return self._json({'ids': ids,
                                'missing': [i for i in ids if i not in known],
-                               'exporting': bool(RADIO_EXPORT['running'])})
+                               'exporting': bool(RADIO_EXPORT['running']),
+                               'error': RADIO_EXPORT.get('error')})
         if p == '/api/library':
             # The finished-music set: the Library tab's and the add-picker's
             # source of truth (not /api/jobs, whose 200-newest window drops old

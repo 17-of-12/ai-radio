@@ -51,7 +51,7 @@ header {
 }
 header h1 { font-size: 17px; margin: 0; letter-spacing: .5px; }
 header h1 span { color: var(--accent); font-weight: 400; }
-nav { display: flex; gap: 4px; }
+nav { display: flex; flex-wrap: wrap; row-gap: 4px; gap: 4px; }
 nav .tab { background: transparent; border: 1px solid transparent; }
 nav .tab.active { background: var(--bg3); border-color: var(--line); color: var(--accent); }
 .badge {

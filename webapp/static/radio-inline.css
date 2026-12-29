@@ -73,8 +73,8 @@
 #radio-root .eq i:nth-child(2){height:92%;animation-delay:-.33s!important}
 #radio-root .eq i:nth-child(3){height:75%;animation-delay:-.74s!important}
 #radio-root .eq i:nth-child(4){height:45%;animation-delay:-.56s!important}
-#radio-root.playing .eq i{animation:bands .8s infinite ease-in-out alternate}
-@keyframes bands{0%{transform:scaleY(.32)}45%{transform:scaleY(1.08)}100%{transform:scaleY(.5)}}
+#radio-root.playing .eq i{animation:radio-inline-bands .8s infinite ease-in-out alternate}
+@keyframes radio-inline-bands{0%{transform:scaleY(.32)}45%{transform:scaleY(1.08)}100%{transform:scaleY(.5)}}
 #radio-root .remove{color:var(--muted);min-width:30px;margin-right:4px;min-height:36px}
 #radio-root .remove .icon{width:18px}
 #radio-root #empty{display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;flex:1;min-height:0;padding:10px 14px 18px;gap:11px;border:1px dashed #576fa570;border-radius:12px;background:radial-gradient(ellipse at 50% 29%,#4033ba1c,transparent 69%)}
@@ -313,17 +313,18 @@
 #radio-root .row.drop-before{box-shadow:inset 0 2px 0 0 var(--cyan,#20d7e5)}
 #radio-root .row.drop-after{box-shadow:inset 0 -2px 0 0 var(--cyan,#20d7e5)}
 
-/* ---- embedded in the fusion desk Radio tab (iframe) ----
-   index.html adds html.embedded when window.self !== window.top; the page's
-   own header and footer are the standalone-site chrome and would double up
-   with the desk's own shell. The player itself stays identical. */
-#radio-root html.embedded header,#radio-root html.embedded footer{display:none}
+/* ---- legacy iframe embed (public page framed by the desk) ----
+   index.html adds html.embedded when window.self !== window.top; this is the
+   old ?embed path — the desk now runs the player inline (no iframe). The
+   page's own header and footer are the standalone-site chrome and would
+   double up with the framing page's shell. The player itself stays identical. */
+#radio-root.embedded header,#radio-root.embedded footer{display:none}
 
 /* ---- fusion desk manage mode (player-info.js adds html.desk-manage) ----
    The standalone empty-state panel and the local-MP3 button are this page's
    own chrome; in the desk the picker modal and the published playlist take
    their place, so both go. */
-#radio-root html.desk-manage #empty,#radio-root html.desk-manage #add{display:none !important}
+#radio-root.desk-manage #empty,#radio-root.desk-manage #add{display:none !important}
 
 /* the add slot: a dashed row under #rows, matching .row's geometry
    (11px radius, dashed variant of the row border colour) */
@@ -553,7 +554,20 @@
 #radio-root{overflow:hidden;min-height:0}
 #radio-root .shell{min-height:0;height:100%;width:100%;max-width:none;padding:clamp(8px,.8vw,14px);justify-content:center;box-sizing:border-box}
 #radio-root .deck{flex:1 1 auto;height:100%;min-height:0;max-height:100%;grid-template-rows:minmax(0,1fr) auto}
-#radio-root #stage{height:100%;min-height:0;aspect-ratio:auto}
+#radio-root #stage:not(.expanded){height:100%;min-height:0;aspect-ratio:auto;align-self:stretch}
 #radio-root #queue{min-height:0;max-height:100%}
 #radio-root #rows{max-height:none}
 #radio-root #browse{display:none}
+#radio-root #empty{display:none}
+#radio-root .queue-head{gap:8px}
+@media(max-width:900px){
+  #radio-root{overflow-y:auto}
+  #radio-root .shell{height:auto;min-height:100%}
+  #radio-root .deck{height:auto;max-height:none;grid-template-rows:none}
+  #radio-root #stage:not(.expanded){height:auto;aspect-ratio:1.85;min-height:0}
+  #radio-root #rows{max-height:435px}
+  #radio-root #queue{max-height:none}
+}
+@media(max-width:640px){
+  #radio-root #stage:not(.expanded){aspect-ratio:1.68}
+}

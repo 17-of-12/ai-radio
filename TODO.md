@@ -94,7 +94,7 @@ ships through the release pipeline below; janitorial passes should keep these in
   marked integration patch (`window.FUSION_PLAYER`, `window.RADIO_INLINE`/`RADIO_BASE`) —
   keep standalone `/radio/` working with those globals unset. Exported filenames are
   stable (`<job_id> - <slug>.mp3`); reorder/insert must never rename track files.
-- **Test commands:** `node webapp/radio/test-player-info.js` (141 checks),
+- **Test commands:** `node webapp/radio/test-player-info.js` (145 checks),
   `python3 webapp/tests/run_all.py` (desk contract suite + player harness),
   `python3 -m py_compile webapp/*.py backends/*.py backends/stubs/*.py`,
   `python3 backends/check.py` against the stubs (`python3 backends/stubs/serve.py`).
