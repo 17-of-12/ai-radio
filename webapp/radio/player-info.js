@@ -93,10 +93,15 @@
     catch (e) { /* no reachable parent — the button is inert there anyway */ }
   }
 
+  function pad2(n) { return n < 10 ? '0' + n : String(n); }
+
   function fmtDur(sec) {
     if (typeof sec !== 'number' || !isFinite(sec) || sec < 0) return '';
-    var s = Math.round(sec);
-    return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+    var t = Math.floor(sec);
+    if (t >= 3600) {
+      return Math.floor(t / 3600) + ':' + pad2(Math.floor(t / 60) % 60) + ':' + pad2(t % 60);
+    }
+    return Math.floor(t / 60) + ':' + pad2(t % 60);
   }
 
   /* "Title — A × B.mp3" (the playlist's artist string is already "A × B"),
@@ -310,6 +315,43 @@
       decorateRow(row, entry, info);
       if (row.dataset) row.dataset.infoDecorated = '1';
     }
+    ensureQueueSummary();
+  }
+
+  /* ---- queue summary: track count + total runtime in .queue-head ----
+     The vendored bundle renders a per-row <span class="length"> from the
+     playlist's duration; this adds the whole-list total next to the
+     #playlist-heading. It is rebuilt on every decoration pass (the bundle
+     replaceChildren()s #rows), so it tracks playlist changes. */
+  function ensureQueueSummary() {
+    var head = document.querySelector ? document.querySelector('.queue-head') : null;
+    if (!head) return;
+    var span = head.querySelector ? head.querySelector('#queue-summary') : null;
+    if (!span) {
+      span = document.createElement('span');
+      span.setAttribute('id', 'queue-summary');
+      span.className = 'queue-summary';
+      var h2 = head.querySelector ? head.querySelector('#playlist-heading') : null;
+      if (h2 && head.insertBefore) head.insertBefore(span, h2.nextSibling);
+      else if (head.appendChild) head.appendChild(span);
+      else return;
+    }
+    var playlist = window.FUSION_PLAYLIST || [];
+    var n = playlist.length;
+    var total = 0;
+    for (var i = 0; i < n; i++) {
+      var d = playlist[i] && playlist[i].duration;
+      if (typeof d === 'number' && isFinite(d) && d > 0) total += d;
+    }
+    if (n === 0) {
+      span.hidden = true;
+      span.textContent = '';
+      return;
+    }
+    span.hidden = false;
+    var text = n + (n === 1 ? ' track' : ' tracks');
+    if (total > 0) text += ' \u00b7 ' + fmtDur(total);
+    span.textContent = text;
   }
 
   /* ---- click-and-drag reordering (manage mode only) ----
@@ -611,6 +653,83 @@
     } catch (err) { /* private mode / storage disabled */ }
   }
 
+  /* ---- resume playback after a desk reload (manage mode only) ----
+     The desk stores {jid, t, playing, volume, muted, at} in sessionStorage
+     right before it reloads the player iframe. takeResume() consumes the
+     entry (single use, with a 30 s freshness window) and resumePlayback()
+     restores position, volume and play state on the matching row. */
+  var RESUME_KEY = 'airadio.resume';
+  var RESUME_MAX_AGE_MS = 30000;
+
+  function takeResume() {
+    try {
+      if (typeof sessionStorage === 'undefined' || !sessionStorage) return null;
+      var raw = sessionStorage.getItem(RESUME_KEY);
+      if (!raw) return null;
+      sessionStorage.removeItem(RESUME_KEY);
+      var o = JSON.parse(raw);
+      if (!o || typeof o.jid !== 'string' || !o.jid) return null;
+      if (typeof o.at !== 'number' || Date.now() - o.at > RESUME_MAX_AGE_MS
+          || o.at - Date.now() > 5000) return null;
+      return o;
+    } catch (err) { return null; }
+  }
+
+  function resumePlayback(pb) {
+    var host = document.querySelector ? document.querySelector('#rows') : null;
+    var rows = host && host.querySelectorAll ? host.querySelectorAll('.row') : [];
+    var playlist = window.FUSION_PLAYLIST || [];
+    var idx = -1;
+    var i;
+    for (i = 0; i < rows.length; i++) {
+      if (rows[i].dataset && rows[i].dataset.jobId === pb.jid) { idx = i; break; }
+    }
+    if (idx < 0) {
+      for (i = 0; i < playlist.length; i++) {
+        var info = bySrc.get(norm(playlist[i].src));
+        if (info && info.job_id === pb.jid) { idx = i; break; }
+      }
+    }
+    if (idx < 0 || !rows[idx]) return;
+    var track = rows[idx].querySelector ? rows[idx].querySelector('.track') : null;
+    if (track && track.click) track.click();
+    var a = document.querySelector ? document.querySelector('#audio') : null;
+    if (!a) return;
+    try {
+      if (typeof pb.volume === 'number' && isFinite(pb.volume)) {
+        a.volume = Math.min(1, Math.max(0, pb.volume));
+        var vol = document.querySelector('#volume');
+        if (vol) vol.value = String(a.volume);
+      }
+      if (pb.muted) a.muted = true;
+    } catch (err) { /* no volume control on this UA */ }
+    var applied = false;
+    function apply() {
+      if (applied) return;
+      applied = true;
+      try {
+        var t = Number(pb.t) || 0;
+        if (t > 0) {
+          if (typeof a.duration === 'number' && isFinite(a.duration) && a.duration > 0
+              && t > a.duration - 0.5) t = Math.max(0, a.duration - 0.5);
+          a.currentTime = t;
+        }
+      } catch (err) { /* not seekable yet */ }
+      if (pb.playing) {
+        var pr = null;
+        try { pr = a.play(); } catch (err) { /* noop */ }
+        if (pr && pr.catch) pr.catch(function () { post({ type: 'airadio:resumeBlocked' }); });
+      } else {
+        try { a.pause(); } catch (err) { /* noop */ }
+      }
+    }
+    if (typeof a.readyState === 'number' && a.readyState >= 1) apply();
+    else {
+      if (a.addEventListener) a.addEventListener('loadedmetadata', apply, { once: true });
+      if (typeof setTimeout === 'function') setTimeout(apply, 1500);
+    }
+  }
+
   /* Keyboard equivalent: focus a grip, ArrowUp/ArrowDown moves the row one
      step. Same commit, same message — the handle is the accessible path. */
   function onKeyDown(e) {
@@ -682,6 +801,11 @@
     decorateRows();
     wireReorder();
     if (manageMode()) restoreRowsScroll();
+    if (manageMode()) {
+      var pb = takeResume();
+      if (pb) resumePlayback(pb);
+    }
+    ensureQueueSummary();
     var rowsEl = document.querySelector('#rows');
     if (rowsEl && typeof MutationObserver !== 'undefined') {
       /* childList on #rows only: fires on the bundle's replaceChildren() and

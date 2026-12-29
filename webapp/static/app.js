@@ -990,15 +990,47 @@ function radioReloadBusy() {
     (Date.now() - Math.max(state.radioReorderAt || 0, state.radioDragEndAt || 0) < RADIO_RELOAD_QUIET_MS);
 }
 
-/* Is the embedded player currently playing? The frame's <audio> is same-origin
-   (same static server), so contentDocument is reachable; cross-frame access
-   from an about:blank load throws, which means "not playing". */
-function radioFramePlaying() {
+/* Snapshot of what the framed player is doing, so a reload can resume it.
+   jid comes from the row's data-job-id (set by player-info.js in manage
+   mode); null when nothing is loaded or no job id can be resolved. */
+function radioFramePlayback() {
   try {
     const f = $('#radio-frame');
-    const a = f && f.contentDocument && f.contentDocument.querySelector('audio');
-    return !!(a && !a.paused && !a.ended);
-  } catch { return false; }
+    const d = f && f.contentDocument;
+    const w = f && f.contentWindow;
+    const a = d && d.querySelector('#audio');
+    if (!a) return null;
+    const src = a.getAttribute('src');
+    if (!src) return null;
+    const list = (w && w.FUSION_PLAYLIST) || [];
+    const rows = [...d.querySelectorAll('#rows .row')];
+    const abs = new URL(src, w.location.href).href;
+    let jid = '';
+    for (let i = 0; i < rows.length; i++) {
+      const e = list[i];
+      if (e && e.src && new URL(e.src, w.location.href).href === abs) {
+        jid = (rows[i].dataset && rows[i].dataset.jobId) || '';
+        break;
+      }
+    }
+    if (!jid) return null;
+    return {
+      jid, t: Number(a.currentTime) || 0,
+      playing: !a.paused && !a.ended,
+      volume: typeof a.volume === 'number' ? a.volume : 1,
+      muted: !!a.muted,
+      at: Date.now(),
+    };
+  } catch { return null; }
+}
+
+/* Swap the player iframe, first stashing the current track/position so the
+   reloaded player resumes in place (no confirm, no restart). */
+function swapRadioFrame() {
+  const pb = radioFramePlayback();
+  if (pb) { try { sessionStorage.setItem('airadio.resume', JSON.stringify(pb)); } catch { /* storage unavailable */ } }
+  $('#radio-frame').src = '/radio/?embed=1&t=' + Date.now();
+  state.radioDirty = false;
 }
 
 /* Radio tab: the /radio/ player page in an iframe. Load it the first time the
@@ -1011,9 +1043,8 @@ function ensureRadioFrame() {
     f.src = '/radio/?embed=1';
     state.radioFrameLoaded = true;
     state.radioDirty = false;
-  } else if (state.radioDirty && !radioFramePlaying() && !state.radioApplying && !radioReloadBusy()) {
-    f.src = '/radio/?embed=1&t=' + Date.now();
-    state.radioDirty = false;
+  } else if (state.radioDirty && !state.radioApplying && !radioReloadBusy()) {
+    swapRadioFrame();
   }
 }
 
@@ -1033,6 +1064,7 @@ window.addEventListener('drop', ev => { if (state.radioDragging && ev.preventDef
 async function onRadioFrameMessage(d) {
   if (d.type === 'airadio:dragStart') { state.radioDragging = true; }
   else if (d.type === 'airadio:dragEnd') { state.radioDragging = false; state.radioDragEndAt = Date.now(); }
+  else if (d.type === 'airadio:resumeBlocked') toast('player reloaded — press play to resume');
   else if (d.type === 'airadio:openJob' && d.id) openJobById(d.id);
   else if (d.type === 'airadio:browseLibrary') openLibraryPicker();
   else if (d.type === 'airadio:removeTrack' && typeof d.id === 'string') {
@@ -1229,16 +1261,10 @@ function renderPickerRows() {
 
 /* Refresh the Radio tab's iframe with the freshly exported playlist. While
    the export is still running (ffmpeg encodes the newly published tracks)
-   poll /api/radio/playlist until it settles, then swap the frame src. If the
-   player is playing, ask first — the reload restarts it from the top. */
+   poll /api/radio/playlist until it settles, then swap the frame src. The
+   player resumes its current track after the reload. */
 async function applyRadioUpdate() {
   if (state.activeTab !== 'radio') return;
-  if (radioFramePlaying()) {
-    if (!confirm('Apply changes now? The player will restart from the beginning.')) {
-      state.radioDirty = true;  // keep waiting — the poll defers the reload
-      return;
-    }
-  }
   await waitExportThenReload();
 }
 
@@ -1251,8 +1277,7 @@ async function waitExportThenReload() {
       try { d = await api('/api/radio/playlist'); } catch { /* offline — retry */ }
       if (d && !d.exporting) {
         if (!radioReloadBusy()) {
-          $('#radio-frame').src = '/radio/?embed=1&t=' + Date.now();
-          state.radioDirty = false;
+          swapRadioFrame();
           return;
         }
         await new Promise(r => setTimeout(r, 250));

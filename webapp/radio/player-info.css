@@ -327,3 +327,7 @@ html.desk-manage #add{display:none !important}
   color:var(--white,#f4f7fc);
   background-color:#6583dd1a;
 }
+
+/* ---- playlist summary: track count + total runtime in .queue-head ---- */
+.queue-summary{color:var(--muted,#b6c3de);font-size:clamp(.8rem,.92vw,.98rem);font-variant-numeric:tabular-nums;white-space:nowrap;margin-left:auto;margin-right:8px}
+.queue-summary[hidden]{display:none}

@@ -5,10 +5,6 @@ Exposure/planning rules live in [AGENTS.md](AGENTS.md).
 
 ## Player
 
-- [ ] **Keep playback going through a reorder.** Today a reorder re-exports and reloads the
-  player, which restarts the track from the top (after a confirm when playing). Changing
-  the order in place would keep the music playing.
-
 - [ ] **Coalesce keyboard reorders.** Each arrow-key move posts a new order, and the reload
   after the export drops focus from the grip. Batch a burst of keyboard moves into one
   request so repeated presses stay smooth.
