@@ -25,7 +25,7 @@
 #radio-root .intro{margin:clamp(5px,.7vw,12px) clamp(4px,.85vw,15px) clamp(18px,1.55vw,28px)}
 #radio-root h1{font-size:clamp(2.3rem,3.44vw,3.75rem);line-height:1.06;letter-spacing:-.044em;font-weight:730}
 #radio-root .intro p{font-size:clamp(1.05rem,1.51vw,1.55rem);line-height:1.32;font-weight:430;color:var(--muted);margin-top:.3rem;letter-spacing:-.012em}
-#radio-root .deck{display:grid;grid-template-columns:minmax(0,2.21fr) minmax(345px,1fr);gap:var(--gap);grid-template-areas:'scene queue' 'transport transport'}
+#radio-root .deck{display:grid;grid-template-columns:minmax(0,1.9fr) minmax(380px,1.05fr);gap:var(--gap);grid-template-areas:'scene queue' 'transport transport'}
 #radio-root #stage,#radio-root #queue,#radio-root .transport{border-radius:var(--radius);border:1px solid var(--line);background:linear-gradient(160deg,#091226c7,#070e1fc7);min-width:0;overflow:hidden;position:relative}
 #radio-root #stage{grid-area:scene;isolation:isolate;aspect-ratio:1.86;width:100%;background:#030817;align-self:stretch;min-height:385px}
 #radio-root .scene,#radio-root .poster,#radio-root #reactor{position:absolute;inset:0;width:100%;height:100%;display:block}
@@ -64,6 +64,9 @@
 #radio-root .copy{display:grid;flex:1;min-width:0;gap:clamp(3px,.26vw,7px)}
 #radio-root .copy>*{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #radio-root .copy strong{letter-spacing:-.017em;font-size:clamp(1rem,1.29vw,1.4rem);font-weight:650}
+/* titles wrap to two lines instead of clipping to a few characters next to the row actions */
+#radio-root .copy strong{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;white-space:normal;overflow-wrap:anywhere;line-height:1.16}
+#radio-root .current .copy strong{-webkit-line-clamp:2}
 #radio-root .copy span,#radio-root .length,#radio-root time{color:var(--muted);font-size:clamp(.86rem,1.03vw,1.09rem);font-weight:430}
 #radio-root .length,#radio-root time{font-variant-numeric:tabular-nums}
 #radio-root .track .length{margin-left:auto;flex:none;text-align:right}
@@ -89,7 +92,7 @@
 #radio-root #drop,#radio-root #error{position:fixed;text-align:center;z-index:40;font-weight:540}
 #radio-root #drop{inset:12px;display:grid;place-items:center;border-radius:18px;background:#08132aef;font-size:clamp(1.25rem,3vw,2.3rem);pointer-events:none;border:2px dashed #8991ff}
 #radio-root #error{bottom:16px;left:50%;transform:translateX(-50%);padding:12px 18px;border-radius:12px;background:#232e4b;color:var(--white);box-shadow:0 6px 30px #02071899;width:max-content;max-width:92vw}
-#radio-root .transport{grid-area:transport;padding:clamp(13px,1vw,18px) clamp(16px,1.45vw,27px);display:grid;align-items:center;grid-template-columns:minmax(0,1fr) minmax(0,2.06fr) minmax(0,1fr);column-gap:clamp(15px,1.6vw,27px);row-gap:4px;grid-template-areas:'current controls volume' 'current seek volume'}
+#radio-root .transport{grid-area:transport;padding:clamp(13px,1vw,18px) clamp(16px,1.45vw,27px);display:grid;align-items:center;grid-template-columns:minmax(0,1.3fr) minmax(0,1.95fr) minmax(0,.85fr);column-gap:clamp(15px,1.6vw,27px);row-gap:4px;grid-template-areas:'current controls volume' 'current seek volume'}
 #radio-root .current,#radio-root .controls,#radio-root .volume,#radio-root .seek{display:flex;align-items:center;min-width:0}
 #radio-root .current{gap:clamp(13px,1.2vw,20px);grid-area:current}
 #radio-root .current img{width:clamp(65px,6.2vw,106px)}
@@ -129,7 +132,7 @@
 }
 @media(max-width:1100px){
   #radio-root .row .eq{display:none}
-  #radio-root .transport{grid-template-columns:1.25fr 1.9fr .87fr}
+  #radio-root .transport{grid-template-columns:1.35fr 1.85fr .8fr}
   #radio-root .volume{gap:4px}
   #radio-root .track{gap:10px}
   #radio-root .track img{width:56px}
@@ -219,6 +222,9 @@
   #radio-root #empty .disc{width:62px;margin:0 0 3px}
 }
 
+#radio-root footer .gh-link{color:var(--cyan);text-decoration:underline;text-underline-offset:3px;font-weight:500}
+#radio-root footer .gh-link:hover{color:var(--white)}
+
 /* ---- player-info.css (scoped) ---- */
 /* SPDX-License-Identifier: LicenseRef-MITNC-1.1
  * Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
@@ -273,6 +279,44 @@
   }
 }
 
+/* ---- "Influences & lyrics" button under the now-playing title ---- */
+#radio-root .infl-btn{
+  display:inline-flex;
+  align-items:center;
+  align-self:start;
+  width:max-content;
+  max-width:100%;
+  min-width:0;
+  min-height:0;
+  margin:2px 0 0;
+  padding:2px 9px;
+  border:1px solid #2d466e;
+  border-radius:999px;
+  background:#0c1a3166;
+  color:var(--muted,#b6c3de);
+  font:inherit;
+  font-size:.78rem;
+  font-weight:520;
+  line-height:1.35;
+  letter-spacing:.005em;
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  cursor:pointer;
+}
+#radio-root .infl-btn[hidden]{display:none}
+@media(hover:hover){
+  #radio-root .infl-btn:hover{
+    color:var(--white,#f4f7fc);
+    border-color:var(--cyan,#20d7e5);
+    background:#132846;
+  }
+}
+#radio-root .infl-btn:focus-visible{
+  outline:2px solid var(--cyan,#20d7e5);
+  outline-offset:2px;
+}
+
 /* ---- the manage-mode drag grip (player-info.js, desk Radio tab only) ----
    Slimmer than the other row buttons so five of them still fit a row. */
 #radio-root .drag-btn{
@@ -294,6 +338,23 @@
   cursor:grab;
 }
 #radio-root .drag-btn:active{cursor:grabbing}
+#radio-root .drag-btn:focus-visible{outline:2px solid var(--cyan,#20d7e5);outline-offset:2px}
+
+/* touch fallback: explicit move buttons shown on coarse pointers / narrow
+   screens where HTML5 drag-and-drop does not fire */
+#radio-root .move-ctl{display:none;flex:none;gap:2px;align-items:center;margin:0 2px 0 0}
+#radio-root .move-btn{
+  display:inline-flex;align-items:center;justify-content:center;
+  width:28px;height:34px;min-width:28px;min-height:34px;padding:0;margin:0;
+  border:1px solid var(--line,#243652);border-radius:9px;background:transparent;
+  color:var(--muted,#b6c3de);font:inherit;font-size:15px;line-height:1;cursor:pointer;
+}
+#radio-root .move-btn:enabled:hover{background-color:#6583dd1a;color:var(--white,#f4f7fc)}
+#radio-root .move-btn:focus-visible{outline:2px solid var(--cyan,#20d7e5);outline-offset:2px}
+@media(pointer:coarse), (max-width:640px){
+  #radio-root .move-ctl{display:inline-flex}
+  #radio-root .drag-btn{display:none}
+}
 #radio-root .drag-btn .ti-ico{
   width:15px;
   height:15px;

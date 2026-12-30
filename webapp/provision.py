@@ -385,7 +385,7 @@ class ProvisionWorker:
         # fetch only when the record has neither mb_status 'ok' nor any link —
         # ok (with or without links) and not_found-with-a-link are cached
         # results; not_found-with-no-links and error are retried.
-        if old.get('mb_status') == 'ok' or any(links.values()):
+        if old.get('mb_status') in ('ok', 'not_found') or any(links.values()):
             return 'skipped'
         try:
             res, members = backfill_links.fetch_artist(name, old or None)

@@ -5,91 +5,145 @@ Exposure/planning rules live in [AGENTS.md](AGENTS.md).
 
 ## Player
 
-- [ ] **Coalesce keyboard reorders.** Each arrow-key move posts a new order, and the
-  in-place playlist refresh re-renders the rows and drops focus from the grip. Batch a
-  burst of keyboard moves into one request so repeated presses stay smooth.
+- [x] **Coalesce keyboard reorders.** Arrow-key moves currently post a reorder on every
+  keypress. Batch a burst into one request (debounce ~250 ms, flush on blur/dragstart)
+  without losing grip focus.
 
-- [ ] **Check the drag grip in WebKit.** `player-info.js` sets `draggable="true"` on a
-  `<button>`; Safari has historically been unreliable about drag starts from buttons.
-  Verify in Safari, or move the grip to a `span` with `role="button"`.
+- [x] **Make the drag grip WebKit-safe.** Move the drag handle from `<button draggable>`
+  to a `<span role="button" tabindex="0" draggable="true">` so Safari can start drags
+  reliably while keyboard focus/activation keeps working.
 
-## Playlist and export
+- [x] **Remember radio volume/mute and last track/position.** Use a separate localStorage
+  key from `radio_playback` (which is for Fusion previews). Restore paused — never
+  autoplay — and handle missing/changed playlist entries gracefully.
 
-- [ ] **Make publish requests safe to retry.** `POST /api/radio/publish` toggles membership.
-  If the response gets lost, a retry undoes the change. Support explicit add and remove
-  operations so repeating either request leaves the same playlist.
+- [x] **Expanded lyrics editor.** Add an expand toggle for the Fusion lyrics textarea
+  (large overlay/dialog, same value, Escape/close returns focus). Keep the inline editor
+  and the counts/status synced.
 
-- [ ] **Show export failures in Library.** `GET /api/radio/playlist` reports `exporting: false`
-  after both success and failure. Return the last error, display it and clear it on success.
+- [x] **Touch reorder fallback.** HTML5 drag-and-drop does not work on iOS/touch. Add
+  accessible Move up / Move down controls (shown on coarse pointers/narrow screens) that
+  call the same reorder path as the keyboard grip.
 
-- [ ] **Distinguish missing jobs from older tracks.** Library labels any unresolved row
-  “job missing.” Use the playlist API's `missing` IDs to confirm which jobs are gone.
-  For older tracks outside the loaded lists, try `GET /api/jobs/{id}`.
+## Playlist, Queue and export
 
-## Queue
+- [x] **Make publish requests safe to retry.** `POST /api/radio/publish` should accept an
+  explicit `action: "add" | "remove"` (keep the legacy toggle when omitted), so repeating
+  a request cannot undo it. Update the desk to send explicit actions and add tests.
 
-- [ ] **Flag hidden history.** `GET /api/jobs` returns the newest 200 jobs. Tell the client
-  when older jobs exist. With exactly 200 jobs there should be no notice. With 201, show one.
+- [x] **Show hidden job history.** `/api/jobs` returns the newest 200. Add an explicit
+  meta response (`?meta=1` returning `{jobs, total, hidden}` or a sibling endpoint) and
+  show a "showing newest 200 of N" notice only when jobs exceed 200 — exactly 200 shows
+  nothing.
 
-## Roster
+- [x] **Distinguish missing jobs from older tracks.** Use `/api/radio/playlist`'s
+  `missing` IDs to label truly deleted jobs; for an unresolved row not in `missing`,
+  fetch `GET /api/jobs/{id}` once before giving up and label it unavailable rather than
+  "job missing" if that lookup fails only because it is outside the 200 window.
 
-- [ ] **Fix two imported captions.** The full roster (251 artists) was assembled by adding
-  eight `web-added` bands from the old install to the curated 243. Two of those carry
-  bad style/caption text from the old auto-generation: **Jonathan Coulton** reads
-  "Christian worship folk-rock" and **OK Go** reads "Lo-fi indie pop electronic". Their
-  links/about were re-fetched and are correct (Wikipedia/mbid checked); regenerate just
-  those two style/caption pairs with correct genres (the caption prompt used by
-  `add_artist.py`) or edit the two records by hand keeping the `style: ...` caption shape.
-  Spot-check the other six imported records (Dr. Dre, Nick Cave, Bad Religion, Metallica,
-  Megadeth, Guns N' Roses) — their text looks right but was never re-reviewed.
+- [x] **Align caption privacy comments with behavior.** `radio-info.json` intentionally
+  publishes `caption` and `lyrics` (README says so), but `export_radio.py` and a
+  `server.py` comment list caption/lyrics as private. Fix the comments/docstrings and pin
+  the intended public field set in `test_desk.py`.
 
-## Server / LLM compatibility
+## Roster and LLM compatibility
 
-- [ ] **Retry without `chat_template_kwargs` on HTTP 400.** Every chat request sends
-  `chat_template_kwargs: {"enable_thinking": false}` (required by the reference
-  Radiance/Qwen4 endpoint). A strict OpenAI-compatible server may reject the unknown
-  field with 400; retry once without it on 400.
+- [x] **Fix two imported captions.** Jonathan Coulton ("Christian worship folk-rock") and
+  OK Go ("Lo-fi indie pop electronic") still carry bad old auto-generated style/caption
+  text. Regenerate/rewrite those two records in the dev and live catalogs (back up live
+  first) and spot-check the other six imported bands (Dr. Dre, Nick Cave, Bad Religion,
+  Metallica, Megadeth, Guns N' Roses). **Dev catalog updated + six others spot-checked;
+  live catalog patch is applied during the release entry below.**
 
-## Release checks
+- [x] **Retry LLM chat requests without `chat_template_kwargs` on HTTP 400.** Apply the
+  one-time retry to every chat caller (`add_artist.py`, `server.py`, `write_about.py`) so
+  strict OpenAI-compatible servers work; add a test with a stub that returns 400 when the
+  field is present.
 
-- [ ] **Catch unintended player changes.** The repo and [17 of 12 Radio](https://17of12.tech/radio/)
-  have separate copies of `player-info.js` and `player-info.css`. Check each copy against
-  its expected checksum so intentional site changes stay intact. Run the
-  [player tests](webapp/radio/test-player-info.js) when either file changes.
+## Security hardening from the adversarial review
 
-- [ ] **Test the desk side of the radio messages.** `window.AIRadio.handle`
-  (`handleRadioMessage`) in [app.js](webapp/static/app.js) holds the permutation check for
-  reorder requests but has no automated test (the server re-validates the same list).
+- [x] **Proxy-aware, thread-safe login throttle.** Key failures by trusted forwarded
+  client IP when the peer is a configured trusted proxy (`RADIO_TRUSTED_PROXIES`, default
+  loopback), guard `LOGIN_FAILS` with a lock, and test that a shared proxy IP no longer
+  lets one client lock out everyone.
+
+- [x] **Invalidate sessions on password change.** Store a password fingerprint with the
+  session store; drop all tokens when the configured password changes; keep the logout
+  endpoint/TTL/0600 file permissions and add a test.
+
+- [x] **Security headers and CSP.** Remove inline `<script>` blocks and inline `onerror=`
+  handlers (move bootstrap scripts to files, use delegated listeners), then send
+  `Content-Security-Policy` (script-src 'self', no inline handlers), `X-Content-Type-Options:
+  nosniff`, `Referrer-Policy`, `frame-ancestors 'self'`, and hide the Python version in
+  `Server`. Add header/HTML contract tests.
+
+- [x] **Request timeouts, bounded concurrency and queue bounds.** Set a socket timeout on
+  the handler, cap concurrent request threads (503 when saturated), and reject
+  `/api/jobs/music` / `/api/jobs/cover` beyond a sane pending-queue limit with a clear 429.
+  Add tests for the queue bound and timeout attribute.
+
+- [x] **Minor review leftovers.** Case-insensitive `/api/artist/<name>`; containment check
+  for `radio_info.py`'s `probe_tags`; `fsync` in `jobs_save`; sanitize the
+  `/api/covers` Content-Disposition filename; stop serving `test-player-info.js` under
+  `/radio/`; add `DEPLOY*.md` to a tracked `.gitignore` rule and tighten local runbook
+  permissions (rotate the live password outside code — owner action).
+
+## Release, contracts and verification
+
+- [x] **Contract test for the duplicated player markup.** Assert the standalone
+  `webapp/radio/index.html` and inline `webapp/static/index.html` copies share the same
+  player element IDs/controls (the CSS copy is already guarded by
+  `scope_player_css.py --check`).
+
+- [x] **Player copy checksum check.** Compare any deployed static 17of12.tech/radio copy
+  of `player-info.js` / `player-info.css` against the repo copy and record the expected
+  checksums or sync intentionally; keep `test-player-info.js` in the loop when either
+  changes.
+
+- [x] **Test the desk side of radio messages.** Extract the reorder-permutation validation
+  into a small testable JS helper loaded by the desk, and add Node tests proving forged,
+  duplicate, wrong-length and valid permutations are handled.
+
+- [ ] **Second-pass review and release.** Re-run master-architect + reviewer + adversarial
+  security peers over the final change set, fix findings, publish the release PR to GitHub,
+  deploy code-only to the live host (excluding `fusion/` and live player exports), finish the one
+  remaining missing-artist backfill, re-roll the Swing Republic × Alice Francis cover, and
+  verify live (PWA/manifest, influences link, queue cards, re-roll, setup wording, Macklemore
+  attribution).
+  Review fixes landed: rightmost-untrusted XFF throttle, atomic login attempts, PBKDF2
+  session verifier + legacy files dropped, mashup-cover queue gate/409, header/body read
+  deadlines, thread-spawn slot release, input validation 400s, non-loopback bind gate,
+  `/api/jobs/cover` route-order fix, playback-memory harness tests + mute order fix,
+  reorder refresh/toast, missing-job retry/filter, player-copy relative path, TODO scrub.
 
 ## Housekeeping notes for daily agents
 
 Standing facts so nobody "fixes" them by mistake. Specialist work is done in this tree and
 ships through the release pipeline below; janitorial passes should keep these invariants.
 
-- **Host catalog vs release catalog.** The live host runs the full roster (251 curated +
-  imported, plus live desk-added artists such as Ummet Ozcan — 252 as of 2026-12-30);
-  `build_release.py` ships only the **22-artist** steampunk/nerdcore/hip-hop family subset
-  to GitHub. Routine deploys ship code only — **never rsync dev `fusion/` over the host**
-  without merging host-added artists first (one deploy wiped a desk-added artist; see
-  DEPLOY.md). Both catalogs are correct — never sync one over the other.
-- **Dev git history vs GitHub `main`.** GitHub `main` is rebuilt from `release/ai-radio`
-  snapshots: `python3 webapp/publish_repo.py --out release/ai-radio` → branch → PR →
-  merge. Local dev-tree commits (e.g. the catalog import) are deliberately not on `main`;
-  do not push dev history or force-push `main`.
+- **Host catalog vs release catalog.** The live host runs the full roster (~256 artists as
+  of 2026-12-30, including desk-added Macklemore/Ummet Ozcan/Eminem); the release tree
+  ships only the small example subset to GitHub. Routine deploys ship code only — **never
+  rsync dev `fusion/` or `art/` over the host** without merging host-added artists first.
+  Both catalogs are correct — never sync one over the other.
+- **Dev git history vs GitHub `main`.** GitHub `main` is rebuilt from
+  `release/ai-radio` snapshots: `python3 webapp/publish_repo.py --out release/ai-radio` →
+  branch → PR → merge. Local dev-tree commits are deliberately not on `main`; do not push
+  dev history or force-push `main`. The release tree does **not** preserve git history
+  across publishes — README documents the upgrade/data-preservation rules.
 - **Deploy pitfall (rsync).** Syncing the release tree onto the host must exclude the
   runtime export inside `webapp/radio/` — `tracks/`, `covers/`, `assets/covers/`,
   `playlist.js`, `radio-info.json` — or the live station is wiped, AND must exclude
-  `fusion/` (the release tree ships the 22-artist public subset; a 2026-12-30 rsync
-  without `--exclude 'fusion/'` replaced the host's live roster and desk-added artists
-  had to be recovered — see DEPLOY.md). Restore the export with `export_radio.py`; the
-  exact command is in the private `DEPLOY.md`.
-- **Private files in the dev tree.** `DEPLOY.md` and `DEPLOY-HOSTS.md` (ignored via
-  `.git/info/exclude` locally) carry hostnames/paths and must never be committed or
-  shipped. `fusion/artist_meta.csv` is an untracked regenerated mirror — decide whether to
-  track it or add it to `.gitignore`.
+  `fusion/` (the release tree ships the example subset; a 2026-12-30 rsync without
+  `--exclude 'fusion/'` replaced the host's live roster and desk-added artists had to be
+  recovered — see DEPLOY.md). Restore the export with `export_radio.py`; the exact command
+  is in the private `DEPLOY.md`.
+- **Private files in the dev tree.** `DEPLOY.md` and `DEPLOY-HOSTS.md` carry
+  hostnames/paths/credentials and must never be committed or shipped. `fusion/artist_meta.csv`
+  is an untracked regenerated mirror.
 - **Security contract (see AGENTS.md "exposure rules").** `/radio/` and its files are
-  public; every `/api/*` GET except `/api/me` and every POST except `/api/login` return
-  401 without the session cookie (including all inference routes); every response carries
+  public; every `/api/*` GET except `/api/me` and every POST except `/api/login` require a
+  session cookie (including all inference routes); every response carries
   `X-Robots-Tag: noindex, nofollow`; `/robots.txt` returns `Disallow: /`. New routes must
   follow the same split: bytes free, GPU time and state mutation behind the password.
 - **Inline player invariants.** The desk embeds the player in `#radio-root` (no iframe);
@@ -99,9 +153,12 @@ ships through the release pipeline below; janitorial passes should keep these in
   marked integration patch (`window.FUSION_PLAYER`, `window.RADIO_INLINE`/`RADIO_BASE`) —
   keep standalone `/radio/` working with those globals unset. Exported filenames are
   stable (`<job_id> - <slug>.mp3`); reorder/insert must never rename track files.
-- **Test commands:** `node webapp/radio/test-player-info.js` (145 checks),
-  `python3 webapp/tests/run_all.py` (desk contract suite + player harness),
-  `python3 -m py_compile webapp/*.py backends/*.py backends/stubs/*.py`,
+- **PWA is manifest-only by design.** `manifest.webmanifest` + icons, no service worker,
+  no Cache API, no offline cache — do not add versioned caching. Installability needs
+  HTTPS; `RADIO_PUBLIC=0` has no in-app login for an installed instance (documented).
+- **Test commands:** `node webapp/radio/test-player-info.js` (173 checks),
+  `python3 webapp/tests/run_all.py` (contract suite + unit + cover-isolation +
+  player harness + radio-validate), `python3 -m py_compile webapp/*.py backends/*.py backends/stubs/*.py`,
   `python3 backends/check.py` against the stubs (`python3 backends/stubs/serve.py`).
 - **Cosmetic:** `/radio/radio-info.json` 404s on a fresh instance until the first export;
   the player ignores it.

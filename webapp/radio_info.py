@@ -116,7 +116,11 @@ def load_catalog(catalog_dir: str):
 
 def probe_tags(radio_dir: str, rel_src: str) -> dict:
     """ID3 tags via ffprobe; {} if the file is missing or ffprobe fails."""
-    path = os.path.join(radio_dir, rel_src)
+    base = os.path.realpath(radio_dir)
+    path = os.path.realpath(os.path.join(base, rel_src))
+    if path != base and not path.startswith(base + os.sep):
+        print(f'  warning: {rel_src} escapes {radio_dir} — refused', file=sys.stderr)
+        return {}
     if not os.path.isfile(path):
         print(f'  warning: {rel_src} not found under {radio_dir}', file=sys.stderr)
         return {}

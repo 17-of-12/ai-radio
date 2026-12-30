@@ -1,0 +1,18 @@
+{
+  "copies": {
+    "17of12.tech/radio": {
+      "dir": "/home/user/projects/17of12.com/radio",
+      "expected": {
+        "player-info.css": "1cccee881fc9a9dbd1003b105ab353ffe68e90ae8f84c113aad0f23c3c2bc711",
+        "player-info.js": "30238fccb837fcf3ecafdc651e4e30b84529fcdc97750e0713d739a56495b489"
+      }
+    },
+    "ai-radio": {
+      "dir": "webapp/radio",
+      "expected": {
+        "player-info.css": "a67d8ed225d402ffd066646dde9b92795dfdc4cc83d0f9db5bf7d6d52054cedf",
+        "player-info.js": "e8bc7788733639aa584f6205cc986f6a51474246e52ce07d810715288234071d"
+      }
+    }
+  }
+}

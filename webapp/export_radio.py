@@ -24,10 +24,11 @@ The tracks/.keep empty-state marker is written only while the playlist is
 empty and removed as soon as tracks return. Exporting ids against a missing
 or empty jobs.json fails loudly instead of silently emptying the station.
 
-radio-info.json deliberately EXCLUDES private job fields: only src, job_id,
-title, lead, duration_sec, seed, steps, caption, lyrics and artists are
-written — never label, prompt, cover_prompt_used, or anything else from the
-job record.
+radio-info.json is the public player metadata: src, job_id, title, lead,
+duration_sec, seed, steps, caption, lyrics and artists (caption/lyrics are
+deliberately published — the README tells operators to review them). Private
+job fields are excluded: never label, prompt, cover_prompt_used, or anything
+else from the job record.
 
 Importable: export(job_ids, data_dir, catalog_dir, radio_dir)
 CLI: python3 webapp/export_radio.py --data DIR --catalog DIR --radio-dir DIR [--jobs id1,id2]
@@ -117,8 +118,15 @@ def _atomic_copy(src: str, dst: str) -> None:
                 pass
 
 
-def _artist_string(job: dict) -> str:
+def _artist_string(job: dict, resolver=None) -> str:
     a, b = job.get('a') or '', job.get('b') or ''
+    if resolver is not None:
+        ra = resolver.resolve(a.strip(), 'a') if a else None
+        rb = resolver.resolve(b.strip(), 'b') if b else None
+        if ra and ra.get('name'):
+            a = ra['name']
+        if rb and rb.get('name'):
+            b = rb['name']
     return f'{a} × {b}' if a and b else (a or b or 'ai-radio')
 
 
@@ -180,14 +188,14 @@ def export(job_ids, data_dir: str, catalog_dir: str, radio_dir: str) -> dict:
             cover = f'./assets/covers/{jid}.png'
         entries.append({
             'title': title,
-            'artist': _artist_string(job),
+            'artist': _artist_string(job, resolver),
             'album': 'ai-radio fusion desk',
             'genre': '',
             'duration': job.get('duration_sec'),
             'src': urllib.parse.quote(f'./tracks/{fname}'),
             'cover': cover,
         })
-        # private job fields are excluded here on purpose — see the module docstring
+        # public player metadata only (caption/lyrics are intentional; see docstring)
         info_tracks.append({
             'src': f'tracks/{fname}',
             'job_id': jid,

@@ -128,6 +128,7 @@
     var a = entry && entry.artist ? String(entry.artist) : '';
     var base = a ? t + ' \u2014 ' + a : t;
     base = base.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '').replace(/\s{2,}/g, ' ').trim();
+    if (base.length > 120) base = base.slice(0, 120).trim();
     return base ? base + '.mp3' : 'track.mp3';
   }
 
@@ -139,6 +140,18 @@
   function safeHref(u) {
     var s = String(u == null ? '' : u).trim();
     return /^https?:\/\//i.test(s) ? s : '';
+  }
+
+  /* Download/audio src: generated playlists use ./tracks/... or
+     /radio/tracks/...; reject scheme-prefixed values (javascript:, data:)
+     so a hand-edited playlist.js cannot put a script URL in href. */
+  function safeSrc(u) {
+    var s = String(u == null ? '' : u).trim();
+    if (!s) return '';
+    if (/^https?:\/\//i.test(s)) return s;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return '';   // javascript:, data:, blob: ...
+    if (/^(?:\/\/|\/\\)/.test(s)) return '';       // protocol-relative / backslash host
+    return s;
   }
 
   function linksHtml(links) {
@@ -201,9 +214,10 @@
         esc(info.lyrics) + '</pre></details>';
     }
     h += '<div class="ti-actions">';
-    h += '<a class="ti-dl" href="' + esc(entry.src) + '" download="' + esc(dlName(entry)) + '">' +
+    var dlHref = safeSrc(entry.src);
+    if (dlHref) h += '<a class="ti-dl" href="' + esc(dlHref) + '" download="' + esc(dlName(entry)) + '">' +
       SVG_DL + '<span>Download MP3</span></a>';
-    if (window.RADIO_DESK && info.job_id) {
+    if (info.job_id && (window.RADIO_INLINE || (window.RADIO_DESK && window.self !== window.top))) {
       h += '<a class="ti-desk" href="/?job=' + encodeURIComponent(info.job_id) +
         '">Open in fusion desk</a>';
     }
@@ -216,7 +230,16 @@
       dlg.id = 'track-info';
       dlg.addEventListener('click', function (e) {
         if (!e) return;
-        if (e.target === dlg) { dlg.close(); return; }  /* backdrop click */
+        if (e.target === dlg) {
+          /* only a click outside the dialog box closes it; clicks on its
+             own padding also target the dialog element */
+          var rect = dlg.getBoundingClientRect ? dlg.getBoundingClientRect() : null;
+          var outside = !rect || e.clientX == null || e.clientY == null ||
+            e.clientX < rect.left || e.clientX > rect.right ||
+            e.clientY < rect.top || e.clientY > rect.bottom;
+          if (outside) dlg.close();
+          return;
+        }
         /* "open in fusion desk": when the player runs inside the desk's Radio tab
            (inline, or the legacy iframe), don't navigate — hand the job id to
            the desk (AIRadio.handle inline, postMessage to the parent). */
@@ -261,9 +284,13 @@
         row.dataset.jobId = String(info.job_id);
         if (entry.src) row.dataset.src = String(entry.src);
       }
-      drag = document.createElement('button');
+      /* span role=button: Safari historically refuses to start a drag
+         from a <button draggable>, while keyboard focus/activation still
+         works through tabindex + role. */
+      drag = document.createElement('span');
       drag.className = 'drag-btn';
-      drag.setAttribute('type', 'button');
+      drag.setAttribute('role', 'button');
+      drag.setAttribute('tabindex', '0');
       drag.setAttribute('draggable', 'true');
       drag.setAttribute('aria-label', 'Drag to reorder');
       drag.setAttribute('title', 'Drag to reorder (or focus and press ↑ ↓)');
@@ -273,25 +300,44 @@
     var infoBtn = document.createElement('button');
     infoBtn.className = 'info-btn';
     infoBtn.setAttribute('type', 'button');
-    infoBtn.setAttribute('aria-label', 'Track info');
-    infoBtn.setAttribute('title', 'Track info');
+    infoBtn.setAttribute('aria-label', 'Musical influences and lyrics');
+    infoBtn.setAttribute('title', 'Musical influences, links and lyrics');
     infoBtn.innerHTML = SVG_INFO;
     infoBtn.addEventListener('click', function (e) {
       if (e && e.stopPropagation) e.stopPropagation();
       openDialog(entry, info);
     });
 
-    var dl = document.createElement('a');
-    dl.className = 'dl-btn';
-    dl.setAttribute('href', entry.src);
-    dl.setAttribute('download', dlName(entry));
-    dl.setAttribute('aria-label', 'Download MP3');
-    dl.setAttribute('title', 'Download MP3');
-    dl.innerHTML = SVG_DL;
-    dl.addEventListener('click', function (e) {
-      if (e && e.stopPropagation) e.stopPropagation();
-    });
+    var dlHrefRow = safeSrc(entry.src);
+    var dl = null;
+    if (dlHrefRow) {
+      dl = document.createElement('a');
+      dl.className = 'dl-btn';
+      dl.setAttribute('href', dlHrefRow);
+      dl.setAttribute('download', dlName(entry));
+      dl.setAttribute('aria-label', 'Download MP3');
+      dl.setAttribute('title', 'Download MP3');
+      dl.innerHTML = SVG_DL;
+      dl.addEventListener('click', function (e) {
+        if (e && e.stopPropagation) e.stopPropagation();
+      });
+    }
 
+    var moveCtl = null;
+    if (manage && info && info.job_id) {
+      moveCtl = document.createElement('span');
+      moveCtl.className = 'move-ctl';
+      ['up', 'down'].forEach(function (dir) {
+        var mb = document.createElement('button');
+        mb.className = 'move-btn move-' + dir;
+        mb.setAttribute('type', 'button');
+        mb.setAttribute('tabindex', '0');
+        mb.setAttribute('aria-label', 'Move track ' + dir);
+        mb.setAttribute('title', 'Move track ' + dir);
+        mb.textContent = dir === 'up' ? '\u2191' : '\u2193';
+        moveCtl.appendChild(mb);
+      });
+    }
     var rm = null;
     if (manage && info && info.job_id) {
       rm = document.createElement('button');
@@ -313,14 +359,86 @@
       if (drag) { row.insertBefore(drag, after.nextSibling); after = drag; }
       row.insertBefore(infoBtn, after.nextSibling);
       after = infoBtn;
-      row.insertBefore(dl, after.nextSibling);
-      after = dl;
-      if (rm) row.insertBefore(rm, after.nextSibling);
+      if (dl) { row.insertBefore(dl, after.nextSibling); after = dl; }
+      if (rm) { row.insertBefore(rm, after.nextSibling); after = rm; }
+      if (moveCtl) row.insertBefore(moveCtl, after.nextSibling);
     } else if (row.appendChild) {
       if (drag) row.appendChild(drag);
       row.appendChild(infoBtn);
-      row.appendChild(dl);
+      if (dl) row.appendChild(dl);
       if (rm) row.appendChild(rm);
+      if (moveCtl) row.appendChild(moveCtl);
+    }
+  }
+
+  /* ---- "Influences & lyrics" in the now-playing bar ----
+     Surfaces the same per-artist attribution (style/about/links) and lyrics
+     dialog that the row i buttons open, without hunting for a tiny icon.
+     The button lives in .current .copy; the bundle only rewrites #song and
+     #byline text, so it survives track changes. Visibility is synced on
+     track changes (#song MutationObserver + audio loadstart) and after
+     radio-info.json loads. */
+  var inflBtn = null;
+
+  function currentEntryInfo() {
+    var fp = window.FUSION_PLAYER;
+    if (!fp || typeof fp.current !== 'function') return null;
+    var cur = null;
+    try { cur = fp.current(); } catch (e) { cur = null; }
+    if (!cur) return null;
+    var list = window.FUSION_PLAYLIST || [];
+    var entry = (typeof cur.index === 'number' && cur.index >= 0) ? list[cur.index] : null;
+    if ((!entry || (cur.src && norm(entry.src) !== norm(cur.src))) && cur.src) {
+      entry = null;  /* indexed entry disagrees with the playing src: rescan, never reuse it */
+      var key = norm(cur.src);
+      for (var i = 0; i < list.length; i++) {
+        if (list[i] && norm(list[i].src) === key) { entry = list[i]; break; }
+      }
+    }
+    if (!entry) return null;
+    var info = bySrc.get(norm(entry.src || cur.src));
+    if (!info) return null;
+    return { entry: entry, info: info };
+  }
+
+  function syncInfluences() {
+    if (!inflBtn) return;
+    var ci = localMode() ? null : currentEntryInfo();
+    if (!ci) { inflBtn.hidden = true; return; }
+    inflBtn.hidden = false;
+  }
+
+  function wireInfluences() {
+    if (inflBtn) return;
+    var curEl = document.querySelector ? document.querySelector('.current') : null;
+    var copy = curEl && curEl.querySelector ? curEl.querySelector('.copy') : null;
+    if (!copy || !copy.appendChild) return;
+    inflBtn = document.createElement('button');
+    inflBtn.setAttribute('type', 'button');
+    inflBtn.setAttribute('id', 'influences-btn');
+    inflBtn.className = 'infl-btn';
+    inflBtn.textContent = 'Influences & lyrics';
+    inflBtn.setAttribute('aria-label', 'Musical influences and lyrics');
+    inflBtn.setAttribute('title', 'Who inspired this track \u2014 artist links, captions and lyrics');
+    inflBtn.hidden = true;
+    inflBtn.addEventListener('click', function (e) {
+      if (e && e.stopPropagation) e.stopPropagation();
+      var ci = currentEntryInfo();
+      if (ci) openDialog(ci.entry, ci.info);
+    });
+    copy.appendChild(inflBtn);
+    if (typeof MutationObserver !== 'undefined') {
+      var songEl = document.querySelector ? document.querySelector('#song') : null;
+      if (songEl) {
+        new MutationObserver(syncInfluences).observe(songEl, {
+          childList: true, characterData: true, subtree: true
+        });
+      }
+    }
+    var audioEl = document.querySelector ? document.querySelector('#audio') : null;
+    if (audioEl && audioEl.addEventListener) {
+      audioEl.addEventListener('loadstart', syncInfluences);
+      audioEl.addEventListener('play', syncInfluences);
     }
   }
 
@@ -349,6 +467,7 @@
        radio-info.json has been refetched — refresh once and redecorate. */
     if (missing.length) maybeRefreshInfo(missing);
     ensureQueueSummary();
+    syncInfluences();
   }
 
   /* ---- queue summary: track count + total runtime in .queue-head ----
@@ -400,8 +519,10 @@
      Listeners are delegated on #rows: the bundle replaceChildren()s it on
      every playlist change, so per-row listeners would be lost — and they are
      wired once (dndWired) because #rows itself survives. */
-  var dragRow = null;      /* the row being dragged (or keyboard-moved) */
+  var dragRow = null;      /* the row being dragged */
   var dragOrder = null;    /* its id order before the move, for the diff */
+  var kbTimer = null;      /* pending coalesced keyboard reorder */
+  var kbBase = null;       /* DOM order before the keyboard burst started */
   var dropAfter = false;   /* the current drop marker's side */
   var dndWired = false;
   var dragActive = false;  /* a pointer drag (not a keyboard move) is in flight */
@@ -570,6 +691,66 @@
     post({ type: 'airadio:reorderTracks', ids: ids });
   }
 
+  /* Move one row up/down in the DOM; used by keyboard arrows and the touch
+     up/down buttons. Returns false at the ends (no-op). */
+  function moveRowOne(row, up) {
+    var rowsEl = rowsHost();
+    if (!row || !rowsEl || !rowsEl.children) return false;
+    var kids = rowsEl.children;
+    var i = -1;
+    for (var k = 0; k < kids.length; k++) { if (kids[k] === row) { i = k; break; } }
+    var to = up ? i - 1 : i + 1;
+    if (i < 0 || to < 0 || to >= kids.length) return false;
+    if (up) rowsEl.insertBefore(row, kids[to]);
+    else rowsEl.insertBefore(row, kids[to + 1] || null);
+    return true;
+  }
+
+  /* Arrow-key bursts coalesce into one reorder message 250 ms after the last
+     press; the DOM moves immediately so repeated presses feel responsive. */
+  function flushKeyboardReorder() {
+    if (kbTimer) { clearTimeout(kbTimer); kbTimer = null; }
+    var before = kbBase;
+    kbBase = null;
+    if (!before) return;
+    var ids = rowJobIds(rowsHost());
+    if (!ids.length || before.length !== ids.length || before.join('\u0001') === ids.join('\u0001')) return;
+    post({ type: 'airadio:reorderTracks', ids: ids });
+  }
+
+  function queueKeyboardReorder(rowsEl, row, up) {
+    if (!kbTimer) kbBase = rowJobIds(rowsEl);
+    if (!moveRowOne(row, up)) {
+      if (!kbTimer) kbBase = null;
+      return false;
+    }
+    if (kbTimer) clearTimeout(kbTimer);
+    kbTimer = setTimeout(flushKeyboardReorder, 250);
+    return true;
+  }
+
+  function flushKeyboardNow() {
+    if (kbTimer) flushKeyboardReorder();
+  }
+
+  function onMoveClick(e) {
+    var btn = e && e.target && e.target.closest ? e.target.closest('.move-btn') : null;
+    if (!btn) return;
+    var row = btn.closest ? btn.closest('.row') : null;
+    var rowsEl = rowsHost();
+    if (!row || !rowsEl) return;
+    flushKeyboardNow();
+    if (e.preventDefault) e.preventDefault();
+    if (!dragRow) { dragRow = row; dragOrder = rowJobIds(rowsEl); }
+    if (!moveRowOne(row, btn.classList && btn.classList.contains('move-up'))) {
+      clearDragState();
+      return;
+    }
+    commitReorder();
+  }
+
+  function onRowsFocusOut() { if (kbTimer) flushKeyboardReorder(); }
+
   function rowUnder(e, rowsEl) {
     var row = e && e.target && e.target.closest ? e.target.closest('.row') : null;
     if (!row || row === dragRow) return null;
@@ -580,6 +761,7 @@
   function onDragStart(e) {
     var rowsEl = rowsHost();
     if (!rowsEl) return;
+    flushKeyboardNow();  /* a pending keyboard burst becomes one message first */
     var grip = e && e.target && e.target.closest ? e.target.closest('.drag-btn') : null;
     var row = grip && grip.closest ? grip.closest('.row') : null;
     if (!row || row.parentNode !== rowsEl) return;
@@ -704,7 +886,8 @@
   }
 
   /* Keyboard equivalent: focus a grip, ArrowUp/ArrowDown moves the row one
-     step. Same commit, same message — the handle is the accessible path. */
+     step. Bursts are coalesced (see queueKeyboardReorder). Touch devices get
+     explicit up/down buttons rendered after the row actions. */
   function onKeyDown(e) {
     if (!e) return;
     var grip = e.target && e.target.closest ? e.target.closest('.drag-btn') : null;
@@ -714,16 +897,8 @@
     if (!row || !rowsEl || !rowsEl.children) return;
     var up = e.key === 'ArrowUp';
     if (!up && e.key !== 'ArrowDown') return;
-    var kids = rowsEl.children;
-    var i = -1;
-    for (var k = 0; k < kids.length; k++) { if (kids[k] === row) { i = k; break; } }
-    var to = up ? i - 1 : i + 1;
-    if (i < 0 || to < 0 || to >= kids.length) return;  /* no-op at the ends */
     if (e.preventDefault) e.preventDefault();
-    if (!dragRow) { dragRow = row; dragOrder = rowJobIds(rowsEl); }  /* keyboard move */
-    if (up) rowsEl.insertBefore(row, kids[to]);
-    else rowsEl.insertBefore(row, kids[to + 1] || null);
-    commitReorder();
+    queueKeyboardReorder(rowsEl, row, up);
     if (grip.focus) grip.focus();
   }
 
@@ -737,6 +912,8 @@
     rowsEl.addEventListener('drop', onDrop);
     rowsEl.addEventListener('dragend', onDragEnd);
     rowsEl.addEventListener('keydown', onKeyDown);
+    rowsEl.addEventListener('click', onMoveClick);
+    rowsEl.addEventListener('focusout', onRowsFocusOut);
     rowsEl.addEventListener('scroll', onRowsScroll, { passive: true });
     if (document.addEventListener) {
       document.addEventListener('dragover', onDocDragOver, true);
@@ -774,11 +951,125 @@
     slot.addEventListener('click', function () { post({ type: 'airadio:browseLibrary' }); });
   }
 
-  function init() {
-    decorateRows();
+  /* ---- remember radio volume/mute, last track and per-track position ----
+     Separate key from radio_playback (Fusion previews). Restored selection is
+     paused — never autoplay — and positions resume when a track is selected. */
+  var RADIO_STATE_KEY = 'radio_player_state';
+  var playMemWired = false;
+  function readRadioState() {
+    try {
+      var s = JSON.parse(localStorage.getItem(RADIO_STATE_KEY) || 'null');
+      return (s && typeof s === 'object') ? s : {};
+    } catch (e) { return {}; }
+  }
+  function writeRadioState(st) {
+    try {
+      st.at = Date.now();
+      localStorage.setItem(RADIO_STATE_KEY, JSON.stringify(st));
+    } catch (e) { /* storage unavailable */ }
+  }
+  /* Stable playlist-relative key: browsers resolve the audio src IDL property
+     to an absolute URL, and the base path differs between inline and standalone. */
+  function srcKey(s) {
+    var raw = String(s == null ? '' : s);
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
+      try { raw = new URL(raw, location.href || 'http://local/').pathname; } catch (e) { /* ignore */ }
+    }
+    return norm(raw);
+  }
+  function wirePlaybackMemory() {
+    if (playMemWired) return;
+    playMemWired = true;
+    if (typeof localStorage === 'undefined') return;
+    var audioEl = document.querySelector ? document.querySelector('#audio') : null;
+    var volInput = document.querySelector ? document.querySelector('#volume') : null;
+    var muteBtn = document.querySelector ? document.querySelector('#mute') : null;
+    var saved = readRadioState();
+    var positions = (saved.positions && typeof saved.positions === 'object') ? saved.positions : {};
+    var lastSrc = typeof saved.lastSrc === 'string' ? saved.lastSrc : '';
+    var saveAt = 0;
+    var restorePos = null;
+    function mutedNow() {
+      if (!muteBtn) return false;
+      var l = (muteBtn.getAttribute('aria-label') || muteBtn.getAttribute('title') || '').toLowerCase();
+      return l.indexOf('unmute') === 0;
+    }
+    function persist() {
+      var vol = volInput ? Number(volInput.value) : 0.75;
+      writeRadioState({
+        volume: (typeof vol === 'number' && isFinite(vol)) ? vol : 0.75,
+        muted: mutedNow(), lastSrc: lastSrc, positions: positions,
+      });
+    }
+    if (volInput) {
+      if (typeof saved.volume === 'number' && saved.volume >= 0 && saved.volume <= 1) {
+        volInput.value = String(saved.volume);
+        try {
+          if (typeof volInput.oninput === 'function') volInput.oninput({ target: volInput });
+          else if (volInput.dispatchEvent) volInput.dispatchEvent(new Event('input'));
+        } catch (e) { /* ignore */ }
+      }
+      volInput.addEventListener('input', persist);
+    }
+    if (muteBtn) {
+      // Apply mute after volume, but never click when a saved volume of 0 is
+      // already muted: the bundle's mute handler treats volume 0 as "unmute to
+      // 0.75", which would destroy a saved {volume: 0, muted: true} state.
+      if (saved.muted && saved.volume !== 0) {
+        try { muteBtn.click(); } catch (e) { /* ignore */ }
+      }
+      muteBtn.addEventListener('click', function () { setTimeout(persist, 0); });
+    }
+    if (lastSrc && window.FUSION_PLAYER && typeof window.FUSION_PLAYER.select === 'function') {
+      var list = window.FUSION_PLAYLIST || [];
+      for (var i = 0; i < list.length; i++) {
+        if (list[i] && srcKey(list[i].src) === lastSrc) {
+          try { window.FUSION_PLAYER.select(i); } catch (e) { /* ignore */ }
+          break;
+        }
+      }
+    }
+    if (audioEl && audioEl.addEventListener) {
+      audioEl.addEventListener('loadstart', function () {
+        var src = srcKey(audioEl.getAttribute('src') || '');
+        if (!src) return;
+        lastSrc = src;
+        restorePos = (typeof positions[src] === 'number') ? positions[src] : null;
+        persist();
+      });
+      audioEl.addEventListener('loadedmetadata', function () {
+        if (restorePos == null || restorePos < 1) { restorePos = null; return; }
+        try {
+          if (isFinite(audioEl.duration) && audioEl.duration > 0 &&
+              restorePos < audioEl.duration - 1 && audioEl.currentTime < 1) {
+            audioEl.currentTime = restorePos;
+          }
+        } catch (e) { /* not seekable */ }
+        restorePos = null;
+      });
+      audioEl.addEventListener('timeupdate', function () {
+        var now = Date.now();
+        if (now - saveAt < 1000) return;
+        var t = Number(audioEl.currentTime);
+        var src = srcKey(audioEl.getAttribute('src') || '');
+        if (!src || !isFinite(t) || t <= 0) return;
+        saveAt = now;
+        positions[src] = Math.round(t * 10) / 10;
+        var keys = Object.keys(positions);
+        while (keys.length > 40) { try { delete positions[keys.shift()]; } catch (e) { break; } }
+        persist();
+      });
+    }
+  }
+
+  function init(skipDecorate) {
+    wirePlaybackMemory();
+    wireInfluences();
+    if (!skipDecorate) decorateRows();
     wireReorder();
     if (manageMode()) restoreRowsScroll();
     ensureQueueSummary();
+    syncInfluences();
     var rowsEl = document.querySelector('#rows');
     if (rowsEl && typeof MutationObserver !== 'undefined') {
       /* childList on #rows only: fires on the bundle's replaceChildren() and
@@ -818,8 +1109,12 @@
   }
 
   loadInfo()
-    .then(init)
+    .then(function () { init(false); })
     .catch(function () {
-      /* no overlay — the music keeps playing */
+      /* radio-info.json missing/unreachable (fresh checkout before the first
+         export): still wire the row observer and reorder hooks so the next
+         playlist change can decorate and retry the fetch without a reload.
+         The music keeps playing either way. */
+      try { init(true); ensureQueueSummary(); } catch (e) { /* stay silent */ }
     });
 })();

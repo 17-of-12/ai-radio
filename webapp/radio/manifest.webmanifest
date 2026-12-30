@@ -1,0 +1,32 @@
+{
+  "name": "AI Fusion Radio \u00b7 17 of 12",
+  "short_name": "AI Fusion Radio",
+  "description": "Nerdcore made with local AI by 17 of 12. Listen with a real-time audio visualizer.",
+  "lang": "en",
+  "id": "./",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#050915",
+  "theme_color": "#050915",
+  "icons": [
+    {
+      "src": "assets/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "assets/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "assets/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

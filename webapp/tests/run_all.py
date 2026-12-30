@@ -7,7 +7,7 @@ Usage (from the repo root, dev tree or release tree):
 
     python3 webapp/tests/run_all.py
 
-Runs two suites in order; both must pass:
+Runs the unit, contract, cover-isolation, player and JS-validator suites; all must pass:
 
   1. The python3 unittest contract suite (test_desk.py) against a
      throwaway desk server. The server is hermetic: DATA_DIR, RADIO_DIR,
@@ -149,6 +149,22 @@ def main():
         print(f'ai-radio tests: python contract suite {"PASSED" if ok1 else "FAILED"} '
               f'(exit {r1.returncode})', flush=True)
 
+        # -- suite 1a: small unit checks (LLM compat, hardening, sessions)
+        r1a = subprocess.run([sys.executable, os.path.join(TESTS, 'test_units.py')],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        sys.stdout.write(r1a.stdout)
+        ok1a = r1a.returncode == 0
+        print(f'ai-radio tests: unit suite {"PASSED" if ok1a else "FAILED"} '
+              f'(exit {r1a.returncode})', flush=True)
+
+        # -- suite 1b: cover-failure isolation contract (self-hosted harness)
+        r1b = subprocess.run([sys.executable, os.path.join(TESTS, 'test_cover_isolation.py')],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        sys.stdout.write(r1b.stdout)
+        ok1b = r1b.returncode == 0
+        print(f'ai-radio tests: cover-isolation suite {"PASSED" if ok1b else "FAILED"} '
+              f'(exit {r1b.returncode})', flush=True)
+
         # -- suite 2: node player harness (repo root, per AGENTS.md)
         r2 = subprocess.run([node, 'webapp/radio/test-player-info.js'], cwd=REPO,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -157,7 +173,15 @@ def main():
         print(f'ai-radio tests: player harness {"PASSED" if ok2 else "FAILED"} '
               f'(exit {r2.returncode})', flush=True)
 
-        if not (ok1 and ok2):
+        # -- suite 2b: pure JS validator (desk radio messages)
+        r2b = subprocess.run([node, 'webapp/tests/test_radio_validate.js'], cwd=REPO,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        sys.stdout.write(r2b.stdout)
+        ok2b = r2b.returncode == 0
+        print(f'ai-radio tests: radio-validate suite {"PASSED" if ok2b else "FAILED"} '
+              f'(exit {r2b.returncode})', flush=True)
+
+        if not (ok1 and ok1a and ok1b and ok2 and ok2b):
             print('--- throwaway desk server output (diagnostics) ---', flush=True)
             try:
                 desk.terminate()
