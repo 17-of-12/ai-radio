@@ -83,6 +83,43 @@ class LLMCompatTests(unittest.TestCase):
             srv.server_close()
 
 
+class FetchHardeningTests(unittest.TestCase):
+    def test_link_host_allowlist_and_safe_redirects(self):
+        import add_artist
+        self.assertEqual(add_artist._clean_link('youtube', 'https://www.youtube.com/watch?v=1'),
+                         'https://www.youtube.com/watch?v=1')
+        self.assertEqual(add_artist._clean_link('youtube', 'https://youtu.be/abc'),
+                         'https://youtu.be/abc')
+        self.assertEqual(add_artist._clean_link('youtube', 'https://evil.example/watch'), '')
+        self.assertEqual(add_artist._clean_link('wikidata', 'javascript:alert(1)'), '')
+        self.assertEqual(add_artist._clean_link('bandcamp', 'https://artist.bandcamp.com/x'),
+                         'https://artist.bandcamp.com/x')
+        self.assertEqual(add_artist._clean_link('homepage', 'https://example.org'), 'https://example.org')
+        self.assertEqual(add_artist._clean_link('homepage', 'ftp://example.org'), '')
+
+        # a redirect to an unlisted host or plain http is refused, not followed
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header('Location', 'https://evil.example/payload')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+        srv = HTTPServer(('127.0.0.1', 0), H)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            url = f'http://127.0.0.1:{srv.server_address[1]}/x'
+            with self.assertRaises(urllib.error.URLError):
+                add_artist._get(url, timeout=3)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
 class PlayerCopyContractTests(unittest.TestCase):
     def test_recorded_player_copy_checksums_match(self):
         p = subprocess.run([sys.executable, os.path.join(WEBAPP, 'check_player_copies.py')],
@@ -115,7 +152,12 @@ class ServerHardeningTests(unittest.TestCase):
     def test_hardening_constants_and_password_change_invalidates_session(self):
         setup = (
             "import sys, json, time; sys.path.insert(0, 'webapp'); import server; "
-            "server.SESSIONS['tok'] = time.time(); server.sessions_save(); "
+            "server.SESSIONS['tok'] = time.time(); "
+            "now = time.time(); server.SESSIONS.update({f't{i}': now - i for i in range(100)}); "
+            "server.SESSIONS['expired'] = now - server.SESSION_TTL_S - 10; "
+            "server.sessions_save(); server.SESSIONS.clear(); server.sessions_load(); "
+            "assert len(server.SESSIONS) <= server.SESSIONS_MAX, len(server.SESSIONS); "
+            "assert 'expired' not in server.SESSIONS; "
             "print(json.dumps({'timeout': server.Handler.timeout, "
             "'music_q': server.MAX_MUSIC_QUEUE, 'image_q': server.MAX_IMAGE_QUEUE, "
             "'csp': server.Handler.CSP, 'bounded': hasattr(server, 'BoundedThreadingHTTPServer')}))"

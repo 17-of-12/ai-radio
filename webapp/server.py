@@ -102,6 +102,16 @@ SESSION_COOKIE = 'radio_session'
 SESSION_TTL_S = 7 * 24 * 3600      # server-side expiry; matches the cookie Max-Age
 SESSIONS = {}                      # token -> issued-at unix time
 SESSIONS_LOCK = threading.Lock()
+SESSIONS_MAX = 64                  # one shared password: cap live tokens
+
+
+def sessions_prune_locked(now):
+    """Drop expired tokens and keep only the newest SESSIONS_MAX. Caller holds SESSIONS_LOCK."""
+    for k in [k for k, v in SESSIONS.items() if now - v > SESSION_TTL_S]:
+        SESSIONS.pop(k, None)
+    if len(SESSIONS) > SESSIONS_MAX:
+        for k in sorted(SESSIONS, key=lambda k: SESSIONS[k])[:-SESSIONS_MAX]:
+            SESSIONS.pop(k, None)
 
 # Login throttle: at most 5 failed logins per 60 s per IP — once an IP has
 # burned its quota inside the window, further attempts are rejected with 429
@@ -276,6 +286,8 @@ def sessions_load():
             return
         sess = {str(k): float(v) for k, v in raw['tokens'].items()}
         SESSIONS = {k: v for k, v in sess.items() if now - v <= SESSION_TTL_S}
+        if len(SESSIONS) > SESSIONS_MAX:
+            SESSIONS = dict(sorted(SESSIONS.items(), key=lambda kv: kv[1])[-SESSIONS_MAX:])
     except Exception:
         SESSIONS = {}
 
@@ -284,6 +296,7 @@ def sessions_save():
     try:
         tmp = SESSIONS_FILE + '.tmp'
         with SESSIONS_LOCK:
+            sessions_prune_locked(time.time())
             snap = dict(SESSIONS)
         salt = os.urandom(16).hex()
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -1815,8 +1828,12 @@ def image_worker():
 # ---------------------------------------------------------------- routes -----
 
 class BodyRejected(Exception):
-    """_body() already sent the error response (400/413) — abort the request
+    """_body() already sent the error response (400/413/415) — abort the request
     cleanly instead of the caller dereferencing a None body."""
+
+
+class BadRequest(Exception):
+    """Field validation failed; _dispatch_authed turns it into a 400 JSON error."""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1826,6 +1843,9 @@ class Handler(BaseHTTPRequestHandler):
            "img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; "
            "connect-src 'self'; object-src 'none'; base-uri 'self'; "
            "frame-ancestors 'self'; form-action 'self'")
+    # The public player is designed for iframe embedding (assets/embed.js);
+    # the authenticated desk stays same-origin-framed only.
+    CSP_PUBLIC = CSP.replace("frame-ancestors 'self'", "frame-ancestors *")
 
     def log_message(self, fmt, *args):
         pass
@@ -1863,6 +1883,7 @@ class Handler(BaseHTTPRequestHandler):
     def handle_one_request(self):
         # absolute deadline for reading the request line + headers; a client
         # dribbling bytes can no longer hold a concurrency slot forever
+        self._frame_public = False
         self._read_timer = threading.Timer(REQUEST_HEADER_TIMEOUT_S, self._abort_slow_read)
         self._read_timer.daemon = True
         self._read_timer.start()
@@ -1882,13 +1903,55 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('X-Robots-Tag', 'noindex, nofollow')
             self.send_header('X-Content-Type-Options', 'nosniff')
             self.send_header('Referrer-Policy', 'same-origin')
-            self.send_header('X-Frame-Options', 'SAMEORIGIN')
-            self.send_header('Content-Security-Policy', self.CSP)
+            self.send_header('Permissions-Policy',
+                             'camera=(), microphone=(), geolocation=(), payment=(), usb=()')
+            self.send_header('X-Permitted-Cross-Domain-Policies', 'none')
+            self.send_header('Cross-Origin-Resource-Policy', 'same-origin')
+            self.send_header('Strict-Transport-Security', 'max-age=31536000')
+            if getattr(self, '_frame_public', False):
+                self.send_header('Content-Security-Policy', self.CSP_PUBLIC)
+            else:
+                self.send_header('X-Frame-Options', 'SAMEORIGIN')
+                self.send_header('Content-Security-Policy', self.CSP)
         super().end_headers()
 
     def _client_ip(self):
         return effective_client_ip(self.client_address[0],
                                    self.headers.get('X-Forwarded-For', ''))
+
+    def _origin_allowed(self):
+        """CSRF guard for state-changing POSTs: when a browser supplies an
+        Origin (or Referer), its host must match this request's Host. Requests
+        with neither header (curl, scripts, old clients) still need the
+        SameSite=Lax session cookie and are allowed."""
+        source = (self.headers.get('Origin') or '').strip()
+        if not source:
+            source = (self.headers.get('Referer') or '').strip()
+        if not source:
+            return True
+        host = (self.headers.get('Host') or '').strip().lower()
+        if not host or source.lower() == 'null':
+            return False
+        try:
+            pu = urllib.parse.urlsplit(source)
+        except ValueError:
+            return False
+        if pu.scheme not in ('http', 'https') or not pu.netloc:
+            return False
+        return pu.netloc.lower() == host
+
+    def _text(self, body, key, default='', *, maxlen=None, strip=False):
+        """Validated string field; raises BadRequest (400 JSON) on wrong type or length."""
+        v = body.get(key, default)
+        if v is None:
+            v = ''
+        if not isinstance(v, str):
+            raise BadRequest(f'{key} must be a string')
+        if strip:
+            v = v.strip()
+        if maxlen is not None and len(v) > maxlen:
+            raise BadRequest(f'{key} too long (max {maxlen} chars)')
+        return v
 
     # -- helpers
     MAX_BODY_BYTES = 1024 * 1024  # 1 MiB — /api/login is pre-auth, so the
@@ -1906,10 +1969,13 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != 'HEAD':
             self.wfile.write(body)
 
-    def _json(self, obj, code=200):
+    def _json(self, obj, code=200, extra=None):
         # authenticated API payloads can include private prompts/lyrics/labels;
         # never let browsers or intermediaries store them
-        self._send(code, json.dumps(obj), extra={'Cache-Control': 'no-store'})
+        hdrs = {'Cache-Control': 'no-store'}
+        if extra:
+            hdrs.update(extra)
+        self._send(code, json.dumps(obj), extra=hdrs)
 
     def _cookie_value(self):
         cookie = self.headers.get('Cookie', '')
@@ -1951,6 +2017,12 @@ class Handler(BaseHTTPRequestHandler):
             raise BodyRejected()
         if not n:
             return {}
+        ctype = (self.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
+        if ctype != 'application/json':
+            # blocks no-cors text/plain CSRF bodies; every real client sends JSON
+            self.close_connection = True
+            self._json({'error': 'Content-Type must be application/json'}, 415)
+            raise BodyRejected()
         timer = threading.Timer(BODY_READ_TIMEOUT_S, self._abort_slow_read)
         timer.daemon = True
         timer.start()
@@ -1962,10 +2034,14 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             timer.cancel()
         try:
-            return json.loads(raw_body.decode())
+            obj = json.loads(raw_body.decode())
         except (ValueError, UnicodeDecodeError):
             self._json({'error': 'body must be JSON'}, 400)
             raise BodyRejected()
+        if not isinstance(obj, dict):
+            self._json({'error': 'body must be a JSON object'}, 400)
+            raise BodyRejected()
+        return obj
 
     def _file(self, path, ctype, download_name=None, cache=None):
         if not os.path.isfile(path):
@@ -2259,6 +2335,8 @@ class Handler(BaseHTTPRequestHandler):
         Path: unquote -> normpath -> realpath prefix check against RADIO_DIR;
         ''/'/' maps to index.html; unknown extensions are a 404. Byte ranges
         come from _file(); html/js/css/json are no-cache, media long-cached."""
+        if RADIO_PUBLIC:
+            self._frame_public = True
         root = os.path.realpath(RADIO_DIR)
         try:
             rel = urllib.parse.unquote(p[len('/radio/'):])
@@ -2296,10 +2374,13 @@ class Handler(BaseHTTPRequestHandler):
     # -- POST
     def do_POST(self):
         p = urllib.parse.urlsplit(self.path).path
+        if not self._origin_allowed():
+            return self._json({'error': 'cross-origin request refused'}, 403)
         if p == '/api/login':
             ip = self._client_ip()
             if not login_attempt(ip):
-                return self._json({'error': 'too many attempts'}, 429)
+                return self._json({'error': 'too many attempts'}, 429,
+                                  extra={'Retry-After': str(LOGIN_WINDOW_S)})
             try:
                 body = self._body()
                 pw = body.get('password', '') if isinstance(body, dict) else ''
@@ -2313,26 +2394,43 @@ class Handler(BaseHTTPRequestHandler):
                 login_clear(ip)
                 tok = secrets.token_hex(16)
                 with SESSIONS_LOCK:
-                    SESSIONS[tok] = time.time()
+                    now = time.time()
+                    SESSIONS[tok] = now
+                    sessions_prune_locked(now)
                 sessions_save()
-                return self._send(200, '{}', extra={'Set-Cookie': f'{SESSION_COOKIE}={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_S}{self._cookie_flags()}'})
+                return self._send(200, '{}', extra={
+                    'Cache-Control': 'no-store',
+                    'Set-Cookie': f'{SESSION_COOKIE}={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_S}{self._cookie_flags()}'})
             if not PASSWORD:
                 login_clear(ip)
                 return self._json({'ok': True})
             return self._json({'error': 'bad password'}, 401)
         if p == '/api/logout':
+            if self.headers.get('Content-Length') not in (None, '0'):
+                try:
+                    self._body()
+                except BodyRejected:
+                    return
             tok = self._cookie_value()
             if tok:
                 with SESSIONS_LOCK:
                     SESSIONS.pop(tok, None)
                 sessions_save()
-            return self._send(200, '{}', extra={'Set-Cookie': f'{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{self._cookie_flags()}'})
+            return self._send(200, '{}', extra={
+                'Cache-Control': 'no-store',
+                'Set-Cookie': f'{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{self._cookie_flags()}'})
         if not self._authed():
             return self._json({'error': 'auth required'}, 401)
         try:
             body = self._body()
         except BodyRejected:
             return
+        try:
+            return self._dispatch_authed(p, body)
+        except BadRequest as e:
+            return self._json({'error': str(e)}, 400)
+
+    def _dispatch_authed(self, p, body):
         if p == '/api/setup/start':
             if not provision.start(DATA, REPO, LLM_API, LLM_MODEL):
                 return self._json({'error': 'already running'}, 409)
@@ -2341,10 +2439,10 @@ class Handler(BaseHTTPRequestHandler):
             provision.stop()
             return self._json({'ok': True})
         if p == '/api/radio/publish':
-            jid = (body.get('id') or '').strip()
+            jid = self._text(body, 'id', strip=True, maxlen=80)
             if not jid:
                 return self._json({'error': 'id required'}, 400)
-            action = str(body.get('action') or '').strip().lower()
+            action = self._text(body, 'action', strip=True, maxlen=10).lower()
             if action not in ('', 'add', 'remove'):
                 return self._json({'error': 'action must be add or remove'}, 400)
             changed = False
@@ -2367,9 +2465,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({'ok': True, 'ids': kept, 'changed': changed, 'action': action or 'toggle'})
         if p == '/api/radio/order':
             new_ids = body.get('ids')
-            if not isinstance(new_ids, list):
+            if not isinstance(new_ids, list) or len(new_ids) > 1000:
                 return self._json({'error': 'ids must be a list'}, 400)
-            new_ids = [str(x) for x in new_ids]
+            if not all(isinstance(x, str) and len(x) <= 80 for x in new_ids):
+                return self._json({'error': 'ids must be a list of strings'}, 400)
             with RADIO_LOCK:
                 cur = radio_playlist_load()
                 if len(new_ids) != len(cur) or set(new_ids) != set(cur):
@@ -2378,15 +2477,32 @@ class Handler(BaseHTTPRequestHandler):
             radio_schedule_export(kept)
             return self._json({'ok': True, 'ids': kept})
         if p == '/api/fusion/suggest':
-            return self._json({'draft': fusion_draft(body.get('a', ''), body.get('b', ''), body.get('lead', 'a'))})
+            a = self._text(body, 'a', maxlen=120)
+            b = self._text(body, 'b', maxlen=120)
+            lead = self._text(body, 'lead', default='a', maxlen=8)
+            if lead not in ('a', 'b'):
+                return self._json({'error': 'lead must be a or b'}, 400)
+            return self._json({'draft': fusion_draft(a, b, lead)})
         if p == '/api/fusion/lyrics':
-            a, b = body.get('a', ''), body.get('b', '')
-            lead = body.get('lead', 'a')
+            a = self._text(body, 'a', maxlen=120)
+            b = self._text(body, 'b', maxlen=120)
+            lead = self._text(body, 'lead', default='a', maxlen=8)
+            if lead not in ('a', 'b'):
+                return self._json({'error': 'lead must be a or b'}, 400)
+            caption = self._text(body, 'caption', maxlen=4000)
+            duration = None
+            if body.get('duration_sec') is not None:
+                try:
+                    duration = float(body.get('duration_sec'))
+                except (TypeError, ValueError):
+                    return self._json({'error': 'duration_sec must be a number 15-600'}, 400)
+                if not (15 <= duration <= 600):
+                    return self._json({'error': 'duration_sec must be 15-600'}, 400)
             starter = next((s for s in STARTERS if {s['a'], s['b']} == {a, b}), None)
             if starter and starter.get('lyrics') and not body.get('force_llm'):
                 return self._json({'lyrics': starter['lyrics'], 'source': 'starter'})
             try:
-                text, model = lyrics_llm(a, b, lead, body.get('duration_sec'), body.get('caption') or '')
+                text, model = lyrics_llm(a, b, lead, duration, caption)
                 return self._json({'lyrics': text, 'source': 'llm', 'model': model})
             except Exception as e:
                 return self._json({'lyrics': lyrics_draft(a, b, lead), 'source': 'draft', 'error': str(e)})
@@ -2406,8 +2522,8 @@ class Handler(BaseHTTPRequestHandler):
         if p == '/api/artists/add':
             # add a new band as a background job (MusicBrainz + art + caption
             # + pairings take 10-45 s); poll /api/artists/add/status?id=<id>.
-            name = (body.get('name') or '').strip()
-            hint = (body.get('hint') or '').strip()
+            name = self._text(body, 'name', strip=True, maxlen=120)
+            hint = self._text(body, 'hint', strip=True, maxlen=300)
             if not name:
                 return self._json({'error': 'artist name required', 'code': 'invalid'}, 400)
             if len(name) > 120:
@@ -2448,9 +2564,16 @@ class Handler(BaseHTTPRequestHandler):
         if p == '/api/jobs/music':
             if music_queue_full():
                 return self._json({'error': f'music queue full ({MAX_MUSIC_QUEUE} active) — wait for a render to finish'}, 429)
-            caption = (body.get('caption') or '').strip()
+            caption = self._text(body, 'caption', strip=True, maxlen=4000)
             if not caption:
                 return self._json({'error': 'caption required'}, 400)
+            lyrics = self._text(body, 'lyrics', maxlen=20000)
+            label = self._text(body, 'label', strip=True, maxlen=80)
+            a = self._text(body, 'a', maxlen=120)
+            b = self._text(body, 'b', maxlen=120)
+            lead = self._text(body, 'lead', maxlen=8)
+            if lead not in ('', 'a', 'b'):
+                return self._json({'error': 'lead must be a, b or empty'}, 400)
             try:
                 dur = float(body.get('duration_sec', 200))
             except (TypeError, ValueError):
@@ -2467,16 +2590,18 @@ class Handler(BaseHTTPRequestHandler):
                 seed = int(body.get('seed', 42))
             except (TypeError, ValueError):
                 return self._json({'error': 'seed must be an integer'}, 400)
+            if not (0 <= seed <= 0xFFFFFFFF):
+                return self._json({'error': 'seed must be 0-4294967295'}, 400)
             jid = job_new('music', {
-                'caption': caption, 'lyrics': body.get('lyrics') or '',
+                'caption': caption, 'lyrics': lyrics,
                 'duration_sec': dur, 'seed': seed,
                 'steps': steps,
-                'label': body.get('label', '')[:80], 'a': body.get('a', ''), 'b': body.get('b', ''),
-                'lead': body.get('lead', '')})
+                'label': label, 'a': a, 'b': b,
+                'lead': lead})
             MUSIC_Q.append(jid)
             return self._json({'job_id': jid})
         if p == '/api/covers/delete':
-            jid = (body.get('id') or '').strip()
+            jid = self._text(body, 'id', strip=True, maxlen=80)
             job = JOBS.get(jid)
             if not job:
                 return self._json({'error': 'not found'}, 404)
@@ -2498,7 +2623,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             return self._json({'ok': True})
         if p == '/api/jobs/delete':
-            jid = (body.get('id') or '').strip()
+            jid = self._text(body, 'id', strip=True, maxlen=80)
             job = JOBS.get(jid)
             if not job:
                 return self._json({'error': 'not found'}, 404)
@@ -2523,23 +2648,31 @@ class Handler(BaseHTTPRequestHandler):
         if p == '/api/jobs/cover':
             if image_queue_full():
                 return self._json({'error': f'cover queue full ({MAX_IMAGE_QUEUE} active) — wait for a cover to finish'}, 429)
-            a_slug, b_slug = body.get('a_slug', ''), body.get('b_slug', '')
+            a_slug = self._text(body, 'a_slug', strip=True, maxlen=120)
+            b_slug = self._text(body, 'b_slug', strip=True, maxlen=120)
             if not a_slug or not b_slug:
                 return self._json({'error': 'a_slug and b_slug required'}, 400)
+            for slug_val in (a_slug, b_slug):
+                if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', slug_val) or '..' in slug_val:
+                    return self._json({'error': 'invalid slug'}, 400)
+            prompt = self._text(body, 'prompt', maxlen=2000) or COVER_PROMPT
             try:
                 cseed = int(body.get('seed', 42))
                 csteps = int(body.get('steps', 16))
             except (TypeError, ValueError):
                 return self._json({'error': 'seed and steps must be integers'}, 400)
+            if not (0 <= cseed <= 0xFFFFFFFF):
+                return self._json({'error': 'seed must be 0-4294967295'}, 400)
             if not (1 <= csteps <= 60):
                 return self._json({'error': 'steps must be 1-60'}, 400)
             jid = job_new('cover', {
                 'a_slug': a_slug, 'b_slug': b_slug,
-                'prompt': (body.get('prompt') or COVER_PROMPT)[:600],
+                'prompt': prompt[:600],
                 'seed': cseed, 'steps': csteps})
             IMAGE_Q.append(jid)
             return self._json({'job_id': jid})
         return self._json({'error': 'not found'}, 404)
+
 
 
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):

@@ -141,6 +141,23 @@ default to empty. The default `LLM_MODEL` is `qwen4-35b-a3b`.
 
 </details>
 
+### Hardening defaults
+
+- Session cookie is `HttpOnly`, `SameSite=Lax`, server-expired after 7 days (changing
+  `RADIO_PASSWORD` invalidates every session) and marked `Secure` when a trusted reverse
+  proxy reports HTTPS.
+- State-changing `POST` routes require a JSON object body (`Content-Type:
+  application/json`) and reject cross-origin `Origin`/`Referer` requests; malformed field
+  types return a 400 JSON error instead of dropping the connection.
+- CSP is `script-src 'self'` with no inline scripts/handlers; the desk sends
+  `X-Frame-Options: SAMEORIGIN`, while the public `/radio/` player is allowed to be
+  cross-origin framed (`frame-ancestors *`) for embeds. Responses also carry nosniff,
+  referrer, permissions, cross-domain-policy, CORP and HSTS headers.
+- Login throttling is per real client IP (rightmost untrusted `X-Forwarded-For` hop) with
+  atomic attempt reservation; the outbound artist-metadata fetches only follow HTTPS
+  redirects within their known API domains and restrict MusicBrainz URL relations to the
+  matching service domains.
+
 ## License
 
 ai-radio is source-available under [MIT + No Capture 1.1](LICENSE). See [NOTICE.md](NOTICE.md)
