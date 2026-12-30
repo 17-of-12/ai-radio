@@ -3,12 +3,13 @@
 # Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 """Check the player-info copies against recorded expected checksums.
 
-The ai-radio repo ships webapp/radio/player-info.{js,css}; the separate static
-17of12.tech/radio site keeps its own copy and intentionally freezes its
-playlist/tracks. This records each copy's expected sha256 in
-webapp/player_copies.json so an accidental overwrite/change is caught; run
-with --update after an intentional change. The public copy check is skipped
-when its source directory is not present on this machine.
+The ai-radio repo ships webapp/radio/player-info.{js,css}; the dev manifest
+may also record an operator's separate static player copy (for example a
+frozen public station directory). Each manifest entry records expected sha256
+values so an accidental overwrite/change is caught; run with --update after an
+intentional change. An optional copy entry is skipped when its source
+directory is not present on this machine. The public release ships only the
+ai-radio entry.
 """
 import hashlib
 import json
@@ -37,28 +38,23 @@ def load_manifest():
         return {'copies': {}}
 
 
-def copy_paths(manifest):
+def copy_entries(manifest):
     copies = manifest.setdefault('copies', {})
-    repo = copies.setdefault('ai-radio', {
+    copies.setdefault('ai-radio', {
         'dir': 'webapp/radio',
         'expected': {name: '' for name in FILES},
     })
-    pub = copies.setdefault('17of12.tech/radio', {
-        'dir': os.environ.get('RADIO_PUBLIC_COPY', '../17of12.com/radio'),
-        'expected': {name: '' for name in FILES},
-    })
-    return repo, pub
+    return list(copies.items())
 
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     update = '--update' in argv
     manifest = load_manifest()
-    repo, pub = copy_paths(manifest)
     errors = []
     changed = False
-    for label, spec, must_exist in (('ai-radio', repo, True),
-                                    ('17of12.tech/radio', pub, False)):
+    for label, spec in copy_entries(manifest):
+        must_exist = (label == 'ai-radio')
         base = spec['dir']
         if not os.path.isabs(base):
             base = os.path.join(REPO, base)

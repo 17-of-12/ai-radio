@@ -34,9 +34,16 @@ window.RADIO_TAB_ACTIVE = false;
 
 /* ---------------------------------------------------------------- utils */
 
+function discardResponse(r) {
+  try {
+    if (r && r.body && r.body.cancel) r.body.cancel();
+    else if (r && r.text) r.text().catch(() => {});
+  } catch { /* ignore */ }
+}
+
 async function api(path, opts = {}) {
   const r = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts });
-  if (r.status === 401) { showLogin(); throw new Error('auth'); }
+  if (r.status === 401) { discardResponse(r); showLogin(); throw new Error('auth'); }
   const j = await r.json().catch(() => ({}));
   if (!r.ok) {
     const err = new Error(j.error || `HTTP ${r.status}`);
@@ -68,25 +75,77 @@ function esc(s) {
 
 /* ----------------------------------------------------------------- auth */
 
-function showLogin() { $('#login').classList.remove('hidden'); }
+function showLogin() {
+  $('#login').classList.remove('hidden');
+  requestAnimationFrame(() => { try { $('#login-pw')?.focus(); } catch { /* ignore */ } });
+}
+
+/* Overlay focus management: remember the invoker, focus inside the dialog,
+   trap Tab while it is open and restore focus on close. The native <dialog>
+   elements (track info, lyrics editor) handle this themselves. */
+const overlayStack = [];
+const FOCUSABLE = 'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+function overlayFocus(el, preferred) {
+  if (!el) return;
+  if (!overlayStack.some(x => x.el === el)) {
+    overlayStack.push({ el, prev: document.activeElement && document.activeElement.focus ? document.activeElement : null });
+  }
+  const target = preferred || el.querySelector(FOCUSABLE);
+  if (target) requestAnimationFrame(() => { try { target.focus(); } catch { /* ignore */ } });
+}
+function overlayClosed(el) {
+  const i = overlayStack.findIndex(x => x.el === el);
+  if (i < 0) return false;
+  const rec = overlayStack.splice(i, 1)[0];
+  if (rec.prev && rec.prev.isConnected && typeof rec.prev.focus === 'function') {
+    try { rec.prev.focus(); return true; } catch { /* ignore */ }
+  }
+  return false;
+}
+function activeOverlay() {
+  for (let i = overlayStack.length - 1; i >= 0; i--) {
+    const x = overlayStack[i];
+    if (x.el && !x.el.classList.contains('hidden')) return x.el;
+  }
+  return null;
+}
+function showModal(preferred) {
+  const m = $('#modal');
+  if (!m) return;
+  m.classList.remove('hidden');
+  overlayFocus(m, preferred);
+}
 
 async function boot() {
+  let me;
   try {
-    const me = await api('/api/me');
-    if (me.password_set && !me.authed) return showLogin();
-    if (me.password_set) {
-      const lo = $('#logout-btn');
-      if (lo) {
-        lo.classList.remove('hidden');
-        lo.addEventListener('click', async () => {
-          try { await fetch('/api/logout', { method: 'POST' }); } catch { /* ignore */ }
-          location.reload();
-        });
-      }
+    me = await api('/api/me');
+  } catch (e) {
+    toast('could not reach the desk — reload to try again');
+    return;
+  }
+  if (me.password_set && !me.authed) return showLogin();
+  if (me.password_set) {
+    const lo = $('#logout-btn');
+    if (lo) {
+      lo.classList.remove('hidden');
+      lo.addEventListener('click', async () => {
+        try {
+          const r = await fetch('/api/logout', { method: 'POST' });
+          try { await r.text(); } catch { /* ignore */ }
+        } catch { /* ignore */ }
+        location.reload();
+      });
     }
-  } catch { return showLogin(); }
-  await loadCatalog();
+  }
+  try {
+    await loadCatalog();
+  } catch (e) {
+    toast('catalog failed to load: ' + e.message);
+    return;
+  }
   bindUI();
+  loadRadio().catch(() => {});   // membership for the Fusion result card
   startPolling();
   await loadSetup();
   resumeAddOnBoot(); // re-attach to an add-band job the server still has running
@@ -107,7 +166,7 @@ async function doLogin() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ password: pw }),
     });
-    if (r.ok) { location.reload(); return; }
+    if (r.ok) { try { await r.text(); } catch { /* ignore */ } location.reload(); return; }
     const j = await r.json().catch(() => ({}));
     $('#login-err').textContent = j.error === 'bad password' ? 'wrong password' : (j.error || `HTTP ${r.status}`);
   } catch { $('#login-err').textContent = 'login failed — try again'; }
@@ -206,7 +265,7 @@ function renderRoster(list) {
       <div class="tile-style">${esc(a.style || '')}</div>
       <div class="tile-meta">${a.entries} ${a.entries === 1 ? 'track' : 'tracks'}</div>
     </div>`).join('');
-  $$('.tile', g).forEach(t => t.addEventListener('click', () => openArtist(t.dataset.artist)));
+  $$('.tile', g).forEach(t => t.addEventListener('click', () => openArtist(t.dataset.artist).catch(e => toast('artist failed: ' + e.message))));
 }
 
 $('#roster-search')?.addEventListener('input', e => {
@@ -410,7 +469,7 @@ function closeModal() {
   addUiGen++;
   if (state.addTimer) { clearInterval(state.addTimer); state.addTimer = null; }
   if (state.addJob && state.addJob.phase === 'done') state.addJob = null;
-  if (wasOpen) {
+  if (wasOpen && !overlayClosed(modal)) {
     const back = $('#add-artist-btn');
     if (back) back.focus();
   }
@@ -459,7 +518,7 @@ async function resumeAddOnBoot() {
 function openAddArtist() {
   const job = state.addJob;
   $('#modal-box').classList.add('add-box');
-  $('#modal').classList.remove('hidden');
+  showModal();
   syncAddChip(); // the wizard is on screen — the chip would be a duplicate
   if (job && job.phase === 'running') {
     // re-attach to the live job: render from the last snapshot, then poll
@@ -504,7 +563,7 @@ function renderAddForm(prefill = {}) {
       <button type="button" class="ghost" id="add-cancel">Cancel</button>
       <button type="button" class="primary" id="add-go">Add band</button>
     </div>`;
-  $('#modal').classList.remove('hidden');
+  showModal();
   const nameEl = $('#add-name');
   if (prefill.name) nameEl.value = prefill.name;
   if (prefill.hint) $('#add-hint').value = prefill.hint;
@@ -615,7 +674,7 @@ function renderAddRunning(job) {
     <div class="add-foot">
       <button type="button" class="ghost" id="add-close-run">Close — keeps running</button>
     </div>`;
-  $('#modal').classList.remove('hidden');
+  showModal();
   const nameEl = $('#add-run-name');
   if (nameEl) nameEl.textContent = job.name || '';
   if (job.hint) {
@@ -792,7 +851,7 @@ function renderAddError(job) {
       <button type="button" class="ghost" id="add-edit">Edit details</button>
       <button type="button" class="primary" id="add-retry">Try again</button>
     </div>`;
-  $('#modal').classList.remove('hidden');
+  showModal();
   const nameEl = $('#add-run-name');
   if (nameEl) nameEl.textContent = job.name || '';
   const txt = $('#add-error-text');
@@ -856,7 +915,7 @@ function renderAddDone(job) {
       <button type="button" class="ghost" id="add-again">Add another</button>
       <button type="button" class="primary" id="add-view">View artist</button>
     </div>`;
-  $('#modal').classList.remove('hidden');
+  showModal();
   const ph = box.querySelector('.add-done-art.placeholder');
   if (r.art) {
     const img = box.querySelector('img.add-done-art');
@@ -952,7 +1011,7 @@ async function openArtist(name) {
     <div class="modal-actions">
       <button class="primary" id="modal-fuse">Use in Fusion →</button>
     </div>`;
-  $('#modal').classList.remove('hidden');
+  showModal();
   $('#modal-box .modal-x').addEventListener('click', closeModal);
   $$('#modal-box [data-attr]').forEach(b => b.addEventListener('click', () => openArtist(b.dataset.attr)));
   $('#modal-fuse').addEventListener('click', () => {
@@ -1334,7 +1393,8 @@ function renderFxResult(job) {
   const pendingHtml = pending.length
     ? `<div class="fx-res-queued">${pending.length} more queued — ${esc(pending.join(', '))}</div>` : '';
   const sig = [job.status, job.cover_url || '', job.wall_s || 0,
-    job.cover_status || '', pending.join('|')].join('|');
+    job.cover_status || '', state.radio.ids.includes(job.id) ? 'in' : 'out',
+    pending.join('|')].join('|');
   if (box.dataset.jobId === job.id && box.dataset.sig === sig) return;
   box.dataset.jobId = job.id;
   box.dataset.status = job.status;
@@ -1621,7 +1681,13 @@ async function pollJobs() {
   if (state.pendingJob) {
     const j = state.jobs.find(x => x.id === state.pendingJob);
     if (j) { openJobModal(j); state.pendingJob = null; }
-    else if (state.jobs.length) state.pendingJob = null; // unknown id — drop it
+    else if (state.jobs.length) {
+      // published id outside the 200-newest window: fetch it once; openJobById
+      // toasts on a genuine 404 instead of silently dropping the deep link
+      const pid = state.pendingJob;
+      state.pendingJob = null;
+      openJobById(pid);
+    }
   }
   schedulePoll();
 }
@@ -1894,7 +1960,7 @@ function parsePlaylistJs(text) {
 
 async function fetchRadioEntries() {
   const r = await fetch('/radio/playlist.js?t=' + Date.now(), { cache: 'no-store' });
-  if (!r.ok) throw new Error('playlist.js: HTTP ' + r.status);
+  if (!r.ok) { discardResponse(r); throw new Error('playlist.js: HTTP ' + r.status); }
   return parsePlaylistJs(await r.text());
 }
 
@@ -1911,12 +1977,22 @@ async function syncRadioPlayer() {
       await new Promise(r => setTimeout(r, 500));
     }
     if (!d) { toast('player export is still running'); return; }
-    if (d.error) { toast('player export failed: ' + d.error); return; }
+    if (d.error) {
+      // Surface once and stop the poll loop: otherwise every poll re-toasts
+      // the same persistent export error for as long as the Radio tab is open.
+      state.radioError = d.error;
+      state.radioDirty = false;
+      renderLibrary();
+      toast('player export failed: ' + d.error);
+      return;
+    }
+    state.radioError = null;
     let entries;
-    try { entries = await fetchRadioEntries(); } catch { toast('player playlist could not be read'); return; }
-    if (!(window.FUSION_PLAYER && window.FUSION_PLAYER.setPlaylist)) { toast('player is not ready'); return; }
-    try { window.FUSION_PLAYER.setPlaylist(entries); } catch { toast('player playlist could not be applied'); return; }
+    try { entries = await fetchRadioEntries(); } catch { toast('player playlist could not be read'); state.radioDirty = false; return; }
+    if (!(window.FUSION_PLAYER && window.FUSION_PLAYER.setPlaylist)) { toast('player is not ready'); state.radioDirty = false; return; }
+    try { window.FUSION_PLAYER.setPlaylist(entries); } catch { toast('player playlist could not be applied'); state.radioDirty = false; return; }
     state.radioDirty = false;
+    renderLibrary();
   } finally {
     state.radioApplying = false;
   }
@@ -1971,14 +2047,14 @@ async function openJobById(id) {
   if (!j) {
     try { j = await api('/api/jobs/' + encodeURIComponent(id)); } catch { j = null; }
   }
-  if (!j || j.error) return toast('job not found: ' + id);
+  if (!j || j.id === undefined) return toast('job not found: ' + id);
   openJobModal(j);
 }
 
 async function loadRadio() {
   try {
     const d = await api('/api/radio/playlist');
-    state.radio = { ids: d.ids || [], missing: d.missing || [], exporting: !!d.exporting };
+    state.radio = { ids: d.ids || [], missing: d.missing || [], exporting: !!d.exporting, error: d.error || null };
     Object.keys(state.jobLookups).forEach(id => { if (state.jobLookups[id] === 'error') delete state.jobLookups[id]; });
   } catch { return; }
   renderLibrary();
@@ -2059,6 +2135,12 @@ function renderPlayerRows() {
   $('#lp-count').classList.toggle('hidden', !state.radio.ids.length);
   $('#lp-empty').classList.toggle('hidden', !!state.radio.ids.length);
   $('#lp-exporting').classList.toggle('hidden', !state.radio.exporting);
+  const lerr = $('#lp-export-error');
+  if (lerr) {
+    const msg = state.radioError || state.radio.error || '';
+    lerr.textContent = msg ? 'export failed: ' + msg : '';
+    lerr.classList.toggle('hidden', !msg);
+  }
   box.innerHTML = resolved.map((j, i) => {
     const id = state.radio.ids[i];
     if (!j) {
@@ -2189,13 +2271,17 @@ async function openLibraryPicker() {
   await Promise.all([loadLibrary(), loadRadio()]);
   state.pickerOpen = true;
   $('#lib-picker').classList.remove('hidden');
+  overlayFocus($('#lib-picker'), $('#picker-search'));
   renderPickerRows();
   $('#picker-search').focus();
 }
 
 function closeLibraryPicker() {
-  $('#lib-picker').classList.add('hidden');
+  const m = $('#lib-picker');
+  if (!m || m.classList.contains('hidden')) return;
+  m.classList.add('hidden');
   state.pickerOpen = false;
+  overlayClosed(m);
   applyRadioUpdate();  // closing = accepting the changes so far
 }
 
@@ -2421,10 +2507,14 @@ function openJobModal(j) {
     $('#jm-lyrics-wrap').innerHTML = '';
   }
   $('#job-modal').classList.remove('hidden');
+  overlayFocus($('#job-modal'), $('#jm-close'));
 }
 
 function closeJobModal() {
-  $('#job-modal').classList.add('hidden');
+  const m = $('#job-modal');
+  if (!m || m.classList.contains('hidden')) return;
+  m.classList.add('hidden');
+  overlayClosed(m);
 }
 
 function openLightbox(url, id, kind, aSlug, bSlug, aName, bName) {
@@ -2450,10 +2540,14 @@ function openLightbox(url, id, kind, aSlug, bSlug, aName, bName) {
   box.classList.toggle('hidden', !figures.length);
   $('#lightbox .lightbox-inner').classList.toggle('no-src', !figures.length);
   $('#lightbox').classList.remove('hidden');
+  overlayFocus($('#lightbox'), $('#lightbox-close'));
 }
 
 function closeLightbox() {
-  $('#lightbox').classList.add('hidden');
+  const m = $('#lightbox');
+  if (!m || m.classList.contains('hidden')) return;
+  m.classList.add('hidden');
+  overlayClosed(m);
 }
 
 /* -------------------------------------------------------------- UI bind */
@@ -2496,9 +2590,9 @@ function bindUI() {
     loadPairings(state.pairingMode);
   }));
 
-  $('#focus-artist').addEventListener('change', e => selectFocusArtist(e.target.value.trim()));
+  $('#focus-artist').addEventListener('change', e => selectFocusArtist(e.target.value.trim()).catch(err => toast('pairings failed: ' + err.message)));
   $('#focus-artist').addEventListener('keydown', e => {
-    if (e.key === 'Enter') { e.preventDefault(); selectFocusArtist(e.target.value.trim()); }
+    if (e.key === 'Enter') { e.preventDefault(); selectFocusArtist(e.target.value.trim()).catch(err => toast('pairings failed: ' + err.message)); }
   });
 
   $('#free-go').addEventListener('click', () => {
@@ -2533,7 +2627,7 @@ function bindUI() {
   }
   $('#swap-lead').addEventListener('click', swapPair);
 
-  $('#suggest-btn').addEventListener('click', suggestCaption);
+  $('#suggest-btn').addEventListener('click', () => suggestCaption().catch(e => toast('suggest failed: ' + e.message)));
   $('#caption').addEventListener('input', () => { state.captionEdited = true; updateCaptionCount(); updateRenderEnabled(); });
 
   $('#dur-input').addEventListener('input', e => applyDuration(e.target.value));
@@ -2769,7 +2863,7 @@ function bindUI() {
       else await api('/api/jobs/delete', { method: 'POST', body: JSON.stringify({ id }) });
       toast(mashup ? 'cover removed' : 'deleted');
       closeLightbox();
-      if (!mashup) state.radioDirty = true;
+      state.radioDirty = true;   // cover add/remove must refresh the inline player
       pollJobs();
     } catch (e) { toast('delete failed: ' + e.message); }
     finally { del.disabled = false; }
@@ -2804,9 +2898,24 @@ function bindUI() {
 
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') {
-      if (addModalOpen()) closeModal();
-      closeLightbox(); closeJobModal();
-      if (state.pickerOpen) closeLibraryPicker();
+      const top = activeOverlay();
+      if (!top) return;
+      if (top.id === 'modal') closeModal();
+      else if (top.id === 'lightbox') closeLightbox();
+      else if (top.id === 'job-modal') closeJobModal();
+      else if (top.id === 'lib-picker') closeLibraryPicker();
+      return;
+    }
+    if (e.key === 'Tab') {
+      const top = activeOverlay();
+      if (!top) return;
+      const items = $$(FOCUSABLE, top).filter(el => el.getClientRects().length > 0);
+      if (!items.length) { e.preventDefault(); return; }
+      const first = items[0], last = items[items.length - 1];
+      const active = document.activeElement;
+      if (!top.contains(active)) { e.preventDefault(); (e.shiftKey ? last : first).focus(); }
+      else if (e.shiftKey && active === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && active === last) { e.preventDefault(); first.focus(); }
     }
   });
 }

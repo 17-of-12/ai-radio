@@ -6,13 +6,20 @@ non-loopback bind without a password unless `RADIO_ALLOW_OPEN=1` is set explicit
 ## Exposure model
 
 - `/radio/` and its exported static files are public by default (`RADIO_PUBLIC=1`); every
-  `/api/*` route except `/api/login` and `/api/me` requires the session cookie, and
+  `/api/*` route except `/api/login`, `/api/me` and `POST /api/logout` (which only clears a
+  cookie and is a no-op for unknown tokens) requires the session cookie, and
   `/api/audio/*`, `/api/covers/*`, `/api/jobs*`, and all inference routes are authenticated.
 - Set `RADIO_PASSWORD` or `RADIO_PASSWORD_FILE` before exposing the desk. Put a TLS reverse
-  proxy in front of it and set `RADIO_TRUSTED_PROXIES` to that proxy's address so the login
-  throttle and `Secure` cookie flag see the real client.
+  proxy in front of it, set `RADIO_TRUSTED_PROXIES` to that proxy's address so the login
+  throttle and `Secure` cookie flag see the real client, and either preserve the original
+  `Host` header or list the public hostname in `RADIO_ALLOWED_HOSTS`.
+- Loopback binds reject arbitrary `Host` headers (loopback names, the concrete `RADIO_HOST`,
+  and `RADIO_ALLOWED_HOSTS` are accepted), which blocks DNS-rebinding pages from driving a
+  default passwordless desk. `RADIO_TRUSTED_PROXIES` is empty by default: `X-Forwarded-For`
+  is ignored unless you explicitly trust your proxy.
 - State-changing POSTs require `Content-Type: application/json`, a JSON object body and a
-  same-origin `Origin`/`Referer` when the browser sends one.
+  same-origin `Origin`/`Referer` when the browser sends one. Ambiguous body framing is
+  rejected and unread request bodies force the connection closed.
 
 ## Reporting
 

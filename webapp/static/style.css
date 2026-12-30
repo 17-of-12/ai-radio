@@ -606,7 +606,7 @@ button.linklike:hover { color: var(--accent2); border: none; }
 .toast {
   position: fixed; top: 66px; right: 18px;
   background: var(--bg3); border: 1px solid var(--accent); color: var(--fg);
-  border-radius: 8px; padding: 9px 16px; z-index: 200; font-size: 13.5px;
+  border-radius: 8px; padding: 9px 16px; z-index: 400; font-size: 13.5px;
   box-shadow: 0 8px 24px rgba(0,0,0,.55); max-width: min(400px, 46vw);
 }
 @media (max-width: 560px) { .toast { left: 12px; right: 12px; max-width: none; } }
@@ -722,18 +722,6 @@ nav .tab-link:hover { border-color: var(--accent); }
   .lp-remove { width: 30px; overflow: hidden; text-indent: -999px; position: relative; }
   .lp-remove::after { content: '×'; position: absolute; inset: 0; display: grid; place-items: center; text-indent: 0; font-size: 15px; }
 }
-
-/* radio tab: the player runs inline in #radio-root (markup copied from
-   /radio/, styles scoped by webapp/scope_player_css.py into radio-inline.css) */
-.radio-wrap { display: flex; }
-.radio-frame {
-  flex: 1 1 auto; width: 100%;
-  height: calc(100vh - 118px); min-height: 560px;
-  border: 1px solid var(--line); border-radius: 12px;
-  background: #050915; display: block;
-}
-#radio-root { background: #050915; }
-@media (max-width: 720px) { .radio-frame { height: calc(100vh - 150px); min-height: 480px; } }
 
 /* add-from-library picker (modelled on .job-modal-box; rows reuse .lib-row) */
 .picker-box {
@@ -891,3 +879,4 @@ nav .tab-link:hover { border-color: var(--accent); }
   .add-foot .primary { margin-left: 0; flex: 1 1 auto; }
   .add-examples { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 2px; }
 }
+.lib-chip.err{color:#ff9b9b;border-color:rgba(255,120,120,.45)}

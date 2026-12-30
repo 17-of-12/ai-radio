@@ -18,7 +18,7 @@ artists.jsonl.
 
 Usage:
   python3 webapp/write_about.py [--catalog DIR] [--force] [--only NAME ...] [--llm-api URL]
-Restart the desk service afterwards (CATALOG is loaded once at import).
+The desk refreshes sidecar metadata on catalog reads; restarting is not required (stop it before running a batch if you want no concurrent writers).
 """
 import argparse
 import json
@@ -219,7 +219,7 @@ def main():
     print('\n=== write_about report ===')
     print(f'{len(names)} sidecar records in {dt:.1f} min: '
           f'llm {counts["llm"]}, derived {counts["derived"]}, skipped(manual) {counts["skipped"]}')
-    print('note: restart the desk service to pick up the sidecar (CATALOG loads at import)')
+    print('note: the desk refreshes sidecar metadata on catalog reads (no restart needed)')
 
 
 if __name__ == '__main__':

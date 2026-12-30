@@ -176,6 +176,175 @@ finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class ExportAndReleaseScrubTests(unittest.TestCase):
+    def test_export_filename_cap_and_scrub_helpers(self):
+        import export_radio, build_release
+        jid = '20260101-120000-abcdef'
+        fn = export_radio.track_filename({'id': jid, 'label': '😀' * 120})
+        self.assertLessEqual(len(fn.encode('utf-8')), 255)
+        self.assertTrue(fn.startswith(jid + ' - '))
+        self.assertTrue(fn.endswith('.mp3'))
+        with self.assertRaises(export_radio.ExportError):
+            export_radio.track_filename({'id': '../escape', 'label': 'x'})
+        dirty = {'artist': 'A', 'rows': ['row-1'], 'nested': {'row_id': 'row-2'},
+                 'tracks': [{'title': 'T', 'n': 3, 'added': 'Sep 5, 2020', 'scope': 'x'}]}
+        clean = build_release.scrub(dirty)
+        self.assertEqual(clean, {'artist': 'A', 'nested': {},
+                                 'tracks': [{'title': 'T'}]})
+        # the public release tree itself must not carry listening-history ids
+        rel = os.path.join(REPO, 'release', 'ai-radio')
+        if os.path.isdir(rel):
+            import re
+            pat = re.compile(r'^(thumbs-up|my-playlist|pl14)-?\d+$')
+            for name in ('artists.jsonl', 'tracks.jsonl', 'artist_meta.jsonl', 'pairings.jsonl'):
+                path = os.path.join(rel, 'fusion', name)
+                if not os.path.isfile(path):
+                    continue
+                for line in open(path, encoding='utf-8'):
+                    for v in re.findall(r'"([^"]+)"', line):
+                        self.assertIsNone(pat.match(v), f'{name}: private id {v!r}')
+
+
+class AddArtistAboutTests(unittest.TestCase):
+    def test_add_artist_writes_about_sidecar(self):
+        import shutil
+        tmp = tempfile.mkdtemp(prefix='airadio-add-')
+        try:
+            shutil.copytree(os.path.join(REPO, 'fusion'), os.path.join(tmp, 'fusion'))
+            script = (
+                "import os, sys, json; sys.path.insert(0, 'webapp'); import add_artist as A; "
+                "A.sleep_between_mb_calls = lambda: None; "
+                "A.mb_search_artist_ex = lambda name, fast=True: ({'id': 'mbid-test', 'name': name, 'score': 100}, None); "
+                "A.mb_genres = lambda mbid, fast=True: (['folk'], ['test']); "
+                "A.fetch_cover_mb = lambda *a, **k: False; "
+                "A.itunes_tracks = lambda name: [{'track': 'Test Song', 'album': 'Test', 'duration': '3:00'}]; "
+                "A.fetch_cover_itunes = lambda *a, **k: False; "
+                "A.caption_llm = lambda *a, **k: 'Folk rock: warm male tenor, acoustic guitar and steady drums; clean and close.'; "
+                "A.fetch_links = lambda name, mbid=None, allow_search=True, fast=False: ({'artist': name, 'mbid': mbid or '', 'links': {'homepage': 'https://example.org'}, 'mb_status': 'ok'}); "
+                "out = A.add_artist(os.environ['CATALOG_DIR'], 'Test About Band', llm_api='', llm_model=''); "
+                "meta = A.read_meta(os.path.join(os.environ['CATALOG_DIR'], 'fusion')); "
+                "m = meta.get('Test About Band') or {}; "
+                "assert (m.get('about') or '').strip(), m; "
+                "assert m.get('about_source') == 'derived', m.get('about_source'); "
+                "print('about-sidecar ok')"
+            )
+            env = dict(os.environ)
+            env.update({'CATALOG_DIR': tmp})
+            p = subprocess.run([sys.executable, '-c', script], cwd=REPO, env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                               timeout=60)
+            self.assertEqual(p.returncode, 0, p.stdout)
+            self.assertIn('about-sidecar ok', p.stdout)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class RefreshMetaTests(unittest.TestCase):
+    def test_refresh_meta_updates_catalog_from_sidecar(self):
+        import shutil
+        tmp = tempfile.mkdtemp(prefix='airadio-meta-')
+        try:
+            shutil.copytree(os.path.join(REPO, 'fusion'), os.path.join(tmp, 'fusion'))
+            env = dict(os.environ)
+            env.update({'CATALOG_DIR': tmp, 'DATA_DIR': os.path.join(tmp, 'data'),
+                        'RADIO_DIR': os.path.join(tmp, 'radio'),
+                        'ARCHIVE_DIR': os.path.join(tmp, 'archive')})
+            script = (
+                "import json, os, sys; sys.path.insert(0, 'webapp'); import server; "
+                "a0 = server.CATALOG['artists'][0]['artist']; "
+                "p = os.path.join(server.REPO, 'fusion', 'artist_meta.jsonl'); "
+                "rows = [json.loads(l) for l in open(p) if l.strip()]; "
+                "[r.__setitem__('about', 'NEW ABOUT') for r in rows if r.get('artist') == a0]; "
+                "open(p, 'w').write(chr(10).join(json.dumps(r) for r in rows) + chr(10)); "
+                "server.refresh_meta(force=True); "
+                "cur = next(a for a in server.CATALOG['artists'] if a['artist'] == a0); "
+                "assert cur.get('about') == 'NEW ABOUT', cur.get('about'); "
+                "print('meta-refresh ok')"
+            )
+            p = subprocess.run([sys.executable, '-c', script], cwd=REPO, env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                               timeout=60)
+            self.assertEqual(p.returncode, 0, p.stdout)
+            self.assertIn('meta-refresh ok', p.stdout)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class LogoutAndPublicCacheTests(unittest.TestCase):
+    def test_unknown_logout_skips_pbkdf2_and_public0_private_cache(self):
+        import shutil
+        tmp = tempfile.mkdtemp(prefix='airadio-unit-')
+        env = dict(os.environ)
+        env.update({
+            'DATA_DIR': os.path.join(tmp, 'data'),
+            'RADIO_DIR': os.path.join(tmp, 'radio'),
+            'ARCHIVE_DIR': os.path.join(tmp, 'archive'),
+            'CATALOG_DIR': REPO,
+            'RADIO_PASSWORD': 'logout-password',
+            'RADIO_PUBLIC': '0',
+        })
+        env.pop('RADIO_TRUSTED_PROXIES', None)
+        os.makedirs(env['RADIO_DIR'], exist_ok=True)
+        with open(os.path.join(env['RADIO_DIR'], 'index.html'), 'w') as f:
+            f.write('<!doctype html><title>p</title>')
+        script = r'''
+import http.client, json, os, sys, threading, time
+sys.path.insert(0, 'webapp')
+import server
+calls = {'n': 0}
+_orig = server._pw_hash
+def counted(pw, salt):
+    calls['n'] += 1
+    return _orig(pw, salt)
+server._pw_hash = counted
+server.PASSWORD = 'logout-password'
+server.SESSIONS.clear()
+# unknown cookie logout: no PBKDF2, no sessions file created
+if os.path.exists(server.SESSIONS_FILE):
+    os.remove(server.SESSIONS_FILE)
+srv = server.BoundedThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+th = threading.Thread(target=srv.serve_forever, daemon=True); th.start()
+port = srv.server_address[1]
+def req(method, path, headers=None):
+    c = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    c.request(method, path, headers=headers or {})
+    r = c.getresponse(); body = r.read(); hd = dict(r.getheaders()); c.close()
+    return r.status, hd, body
+try:
+    st, hd, b = req('POST', '/api/logout', {'Cookie': 'radio_session=unknown'})
+    assert st == 200, (st, b)
+    assert calls['n'] == 0, calls
+    assert not os.path.exists(server.SESSIONS_FILE), 'unknown logout wrote sessions'
+    # known token logout does save
+    server.SESSIONS['known'] = time.time()
+    server.sessions_save()
+    before = calls['n']
+    st, hd, b = req('POST', '/api/logout', {'Cookie': 'radio_session=known'})
+    assert st == 200 and calls['n'] == before + 1, (st, calls)
+    # RADIO_PUBLIC=0: unauthenticated /radio/ is 401; authenticated is
+    # private/no-store with Vary: Cookie
+    st, hd, b = req('GET', '/radio/')
+    assert st == 401, (st, hd)
+    server.SESSIONS['authed'] = time.time()
+    st, hd, b = req('GET', '/radio/', {'Cookie': 'radio_session=authed'})
+    assert st == 200, (st, b)
+    cc = hd.get('Cache-Control', '')
+    assert 'private' in cc and 'no-store' in cc, hd
+    assert hd.get('Vary') == 'Cookie', hd
+    print('logout/cache ok')
+finally:
+    srv.shutdown(); srv.server_close()
+'''
+        try:
+            p = subprocess.run([sys.executable, '-c', script], cwd=REPO, env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                               timeout=60)
+            self.assertEqual(p.returncode, 0, p.stdout)
+            self.assertIn('logout/cache ok', p.stdout)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class PlayerCopyContractTests(unittest.TestCase):
     def test_recorded_player_copy_checksums_match(self):
         p = subprocess.run([sys.executable, os.path.join(WEBAPP, 'check_player_copies.py')],
@@ -195,6 +364,7 @@ class ServerHardeningTests(unittest.TestCase):
             'CATALOG_DIR': REPO,
             'RADIO_PASSWORD': password,
         })
+        env.pop('RADIO_TRUSTED_PROXIES', None)
         try:
             p = subprocess.run([sys.executable, '-c', script], cwd=REPO, env=env,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -210,11 +380,21 @@ class ServerHardeningTests(unittest.TestCase):
             "import os, sys, json, time; sys.path.insert(0, 'webapp'); import server; "
             "server.SESSIONS['tok'] = time.time(); "
             "assert oct(os.stat(server.DATA).st_mode & 0o777) == '0o700', oct(os.stat(server.DATA).st_mode & 0o777); "
+            "assert server.TRUSTED_PROXIES == '', repr(server.TRUSTED_PROXIES); "
+            "assert server.effective_client_ip('127.0.0.1', '203.0.113.5') == '127.0.0.1'; "
+            "assert server.Handler._hostname_of('evil.example') not in server.ALLOWED_HOSTNAMES; "
+            "assert '127.0.0.1' in server.ALLOWED_HOSTNAMES; "
+            "assert oct(os.stat(server.ARCHIVE).st_mode & 0o777) == '0o700', oct(os.stat(server.ARCHIVE).st_mode & 0o777); "
+            "server.archive_meta({'id': 'arch-test', 'label': 'secret'}); "
+            "assert oct(os.stat(os.path.join(server.ARCHIVE, 'meta', 'arch-test.json')).st_mode & 0o777) == '0o600'; "
             "now = time.time(); server.SESSIONS.update({f't{i}': now - i for i in range(100)}); "
             "server.SESSIONS['expired'] = now - server.SESSION_TTL_S - 10; "
             "server.sessions_save(); server.SESSIONS.clear(); server.sessions_load(); "
             "assert len(server.SESSIONS) <= server.SESSIONS_MAX, len(server.SESSIONS); "
             "assert 'expired' not in server.SESSIONS; "
+            "server.LOGIN_FAILS.clear(); "
+            "[server.login_attempt(f'2001:db8::{i:x}') for i in range(12000)]; "
+            "assert len(server.LOGIN_FAILS) <= 10001, len(server.LOGIN_FAILS); "
             "print(json.dumps({'timeout': server.Handler.timeout, "
             "'music_q': server.MAX_MUSIC_QUEUE, 'image_q': server.MAX_IMAGE_QUEUE, "
             "'csp': server.Handler.CSP, 'bounded': hasattr(server, 'BoundedThreadingHTTPServer')}))"

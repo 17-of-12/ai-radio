@@ -30,6 +30,7 @@ Env:
   RADIO_PUBLIC        serve /radio/ without auth (default on)
 """
 import base64
+import copy
 import csv
 import hashlib
 import http.client
@@ -40,6 +41,7 @@ import re
 import secrets
 import shutil
 import socket
+import sys
 import subprocess
 import threading
 import time
@@ -71,9 +73,13 @@ LLM_MODEL = os.environ.get('LLM_MODEL', 'qwen4-35b-a3b')
 PORT = int(os.environ.get('PORT', '8310'))
 RADIO_HOST = os.environ.get('RADIO_HOST', '127.0.0.1')
 # Comma-separated IPs/CIDRs whose X-Forwarded-For header is trusted for the
-# login throttle. Loopback by default (reverse proxy on the same host);
-# never trust XFF from arbitrary peers.
-TRUSTED_PROXIES = os.environ.get('RADIO_TRUSTED_PROXIES', '127.0.0.1,::1')
+# login throttle. Empty by default (XFF ignored); set it to your reverse
+# proxy explicitly — never trust XFF from arbitrary peers.
+TRUSTED_PROXIES = os.environ.get('RADIO_TRUSTED_PROXIES', '')
+# Optional explicit public hostnames accepted in the Host/Origin checks
+# (e.g. radio.example.org behind a reverse proxy). Loopback names and a
+# specific RADIO_HOST are always allowed; wildcard binds are not.
+RADIO_ALLOWED_HOSTS = os.environ.get('RADIO_ALLOWED_HOSTS', '')
 RADIO_ALLOW_OPEN = os.environ.get('RADIO_ALLOW_OPEN', '').strip().lower() in ('1', 'true', 'yes')
 MAX_MUSIC_QUEUE = int(os.environ.get('MAX_MUSIC_QUEUE', '25'))
 MAX_IMAGE_QUEUE = int(os.environ.get('MAX_IMAGE_QUEUE', '100'))
@@ -107,6 +113,7 @@ SESSION_COOKIE = 'radio_session'
 SESSION_TTL_S = 7 * 24 * 3600      # server-side expiry; matches the cookie Max-Age
 SESSIONS = {}                      # token -> issued-at unix time
 SESSIONS_LOCK = threading.Lock()
+SESSIONS_SAVE_LOCK = threading.Lock()
 SESSIONS_MAX = 64                  # one shared password: cap live tokens
 
 
@@ -140,25 +147,6 @@ def _login_fails(ip):
     return fails
 
 
-def login_throttled(ip):
-    """True when the IP already used its failure quota inside the window."""
-    with LOGIN_LOCK:
-        return len(_login_fails(ip)) >= LOGIN_MAX_FAILS
-
-
-def login_fail(ip):
-    with LOGIN_LOCK:
-        if len(LOGIN_FAILS) > 10000:  # IP-spray guard: keep the dict bounded by
-            # evicting the OLDEST entries (a blanket clear() would reset the
-            # throttle for every IP that was still inside its window)
-            keep = 9000
-            for k in sorted(LOGIN_FAILS, key=lambda k: LOGIN_FAILS[k][0])[:len(LOGIN_FAILS) - keep]:
-                LOGIN_FAILS.pop(k, None)
-        fails = _login_fails(ip)
-        fails.append(time.time())
-        LOGIN_FAILS[ip] = fails  # write back: the pruned list above is a local copy
-
-
 def login_clear(ip):
     with LOGIN_LOCK:
         LOGIN_FAILS.pop(ip, None)
@@ -168,11 +156,17 @@ def login_attempt(ip):
     """Atomically check the quota and record one attempt. Returns False when
     the IP is throttled. Successful logins call login_clear(), so net effect
     is still 'at most 5 failed attempts per window'; recording before the
-    password comparison closes the concurrent-request bypass."""
+    password comparison closes the concurrent-request bypass. The IP-spray
+    eviction lives here (the only live path), so a flood of distinct source
+    addresses cannot grow LOGIN_FAILS without bound."""
     with LOGIN_LOCK:
         fails = _login_fails(ip)
         if len(fails) >= LOGIN_MAX_FAILS:
             return False
+        if len(LOGIN_FAILS) > 10000:
+            keep = 9000
+            for k in sorted(LOGIN_FAILS, key=lambda k: LOGIN_FAILS[k][0])[:len(LOGIN_FAILS) - keep]:
+                LOGIN_FAILS.pop(k, None)
         fails.append(time.time())
         LOGIN_FAILS[ip] = fails
         return True
@@ -229,6 +223,34 @@ def effective_client_ip(peer, x_forwarded_for=''):
     return peer
 
 
+def _norm_host_entry(part):
+    part = (part or '').strip().lower()
+    if not part:
+        return ''
+    if part.startswith('['):
+        return part[1:].split(']', 1)[0]
+    if part.count(':') == 1:
+        host, port = part.rsplit(':', 1)
+        if port.isdigit():
+            return host
+    return part
+
+
+def _allowed_hostnames():
+    hosts = {'127.0.0.1', 'localhost', '::1'}
+    h = _norm_host_entry(RADIO_HOST)
+    if h and h not in ('0.0.0.0', '::', '*'):
+        hosts.add(h)
+    for part in (RADIO_ALLOWED_HOSTS or '').split(','):
+        h = _norm_host_entry(part)
+        if h:
+            hosts.add(h)
+    return hosts
+
+
+ALLOWED_HOSTNAMES = _allowed_hostnames()
+
+
 def bind_security_error(host, password, allow_open=False):
     """Non-loopback bind without a password is refused unless opted in."""
     if host in ('127.0.0.1', 'localhost', '::1'):
@@ -242,10 +264,16 @@ for d in (DATA, os.path.join(DATA, 'audio'), os.path.join(DATA, 'covers'),
           RADIO_DIR, os.path.join(RADIO_DIR, 'tracks'),
           os.path.join(RADIO_DIR, 'assets', 'covers')):
     os.makedirs(d, exist_ok=True)
+for _priv in (DATA, os.path.join(DATA, 'audio'), os.path.join(DATA, 'covers')):
+    try:
+        # private prompts/lyrics/tokens live here; keep the tree private
+        os.chmod(_priv, 0o700)
+    except OSError as _e:
+        print(f'DATA_DIR permission warning: could not chmod {_priv} 0700 ({_e})', flush=True)
 try:
-    # jobs.json carries private prompts/lyrics/labels and sessions.json carries
-    # session tokens; keep the whole data directory private to the service user
-    os.chmod(DATA, 0o700)
+    _mode = os.stat(DATA).st_mode & 0o777
+    if _mode != 0o700:
+        print(f'DATA_DIR permission warning: {DATA} is mode {oct(_mode)}, expected 0700', flush=True)
 except OSError:
     pass
 
@@ -256,7 +284,12 @@ except OSError:
 ARCHIVE = os.environ.get('ARCHIVE_DIR', os.path.expanduser('~/.local/share/ai-radio/library'))
 try:
     for _sub in ('', 'audio', 'mp3', 'covers', 'meta'):
-        os.makedirs(os.path.join(ARCHIVE, _sub), exist_ok=True)
+        _ad = os.path.join(ARCHIVE, _sub)
+        os.makedirs(_ad, exist_ok=True)
+        try:
+            os.chmod(_ad, 0o700)
+        except OSError:
+            pass
 except OSError as _e:
     print(f'archive dir {ARCHIVE} unavailable ({_e}) — library backup disabled', flush=True)
     ARCHIVE = None
@@ -304,21 +337,28 @@ def sessions_load():
 
 
 def sessions_save():
+    # Serialize the whole read-hash-write-replace sequence: concurrent login /
+    # logout saves used the same .tmp name and raced os.replace. Unknown-token
+    # logouts no longer call this at all.
     try:
-        tmp = SESSIONS_FILE + '.tmp'
-        with SESSIONS_LOCK:
-            sessions_prune_locked(time.time())
-            snap = dict(SESSIONS)
-        salt = os.urandom(16).hex()
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, 'w') as f:
-            json.dump({'pw_salt': salt, 'pw': _pw_hash(PASSWORD, salt),
-                       'tokens': snap}, f)
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, SESSIONS_FILE)
+        with SESSIONS_SAVE_LOCK:
+            tmp = SESSIONS_FILE + '.tmp-' + secrets.token_hex(4)
+            with SESSIONS_LOCK:
+                sessions_prune_locked(time.time())
+                snap = dict(SESSIONS)
+            salt = os.urandom(16).hex()
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, 'w') as f:
+                    json.dump({'pw_salt': salt, 'pw': _pw_hash(PASSWORD, salt),
+                               'tokens': snap}, f)
+            except Exception:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                raise
+            os.replace(tmp, SESSIONS_FILE)
     except Exception:
         pass
 
@@ -386,6 +426,31 @@ def load_catalog():
 
 CATALOG = load_catalog()
 CATALOG_LOCK = threading.Lock()
+_META_MTIME = {'value': None}
+
+
+def refresh_meta(force=False):
+    """Re-merge fusion/artist_meta.jsonl into CATALOG artists when it changes.
+
+    Provisioning/add-artist write links/about/members to the sidecar while the
+    server runs; /api/catalog and /api/artist must reflect those changes without
+    a restart. Keyed on mtime so polling is a single stat()."""
+    path = os.path.join(REPO, 'fusion', 'artist_meta.jsonl')
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        mtime = None
+    if not force and mtime == _META_MTIME['value']:
+        return
+    meta = add_artist.read_meta(os.path.join(REPO, 'fusion'))
+    with CATALOG_LOCK:
+        for a in CATALOG['artists']:
+            m = meta.get(a['artist']) or {}
+            a['links'] = m.get('links') or {}
+            a['about'] = m.get('about') or ''
+            a['members'] = m.get('members') or []
+            a['mbid'] = a.get('mbid') or m.get('mbid') or ''
+    _META_MTIME['value'] = mtime
 
 
 def refresh_art():
@@ -412,16 +477,15 @@ def refresh_art():
                 art[fn[:-4]] = fn
         except OSError:
             continue  # vanished between listdir and getsize
-    # in-place so any reference held to CATALOG['art'] (e.g. a cover render
-    # that grabbed the dict at call time) sees the update
+    # replace the dict atomically: clear()+update() exposed a transient empty
+    # map to lock-free readers (cover spawns during provisioning polling)
     with CATALOG_LOCK:
-        CATALOG['art'].clear()
-        CATALOG['art'].update(art)
+        CATALOG['art'] = art
     return art
 
 
-# The four arranged starter pairs from fusion/START_HERE.md, both lead
-# directions, verbatim. These are the gold-standard fusion captions.
+# The four curated arranged starter pairs, both lead directions, verbatim.
+# These are the gold-standard fusion captions.
 STARTERS = [
     {
         'a': 'Johnny Hollow', 'b': 'Unwoman', 'mode': 'compatible',
@@ -770,15 +834,26 @@ def music_queue_full():
     return _active_count('music') >= MAX_MUSIC_QUEUE
 
 
+def image_queue_full_locked():
+    """Caller holds JOBS_LOCK."""
+    n = 0
+    for j in JOBS.values():
+        if j.get('kind') == 'cover' and j.get('status') in ('queued', 'rendering'):
+            n += 1
+        elif j.get('kind') == 'music' and j.get('cover_status') in ('queued', 'rendering'):
+            n += 1
+    return n >= MAX_IMAGE_QUEUE
+
+
 def image_queue_full():
     with JOBS_LOCK:
-        n = 0
-        for j in JOBS.values():
-            if j.get('kind') == 'cover' and j.get('status') in ('queued', 'rendering'):
-                n += 1
-            elif j.get('kind') == 'music' and j.get('cover_status') in ('queued', 'rendering'):
-                n += 1
-    return n >= MAX_IMAGE_QUEUE
+        return image_queue_full_locked()
+
+
+# Serializes queue-cap check + job creation + queue append (and the reroll
+# gate uses JOBS_LOCK directly) so concurrent POSTs cannot overshoot caps or
+# spawn two covers for one job.
+CREATE_LOCK = threading.Lock()
 
 # ----------------------------------------------------------- add artist -----
 # POST /api/artists/add used to run the whole 10-45 s MusicBrainz + CAA +
@@ -860,7 +935,10 @@ def jobs_load():
             JOBS = json.load(f)
         if not isinstance(JOBS, dict):
             raise ValueError('jobs.json: not a job map')
-        for j in JOBS.values():
+        for jid, j in list(JOBS.items()):
+            if not isinstance(j, dict):
+                raise ValueError(f'jobs.json entry {jid!r} is not an object')
+            j.setdefault('created', 0)
             if j.get('status') == 'rendering':
                 j['status'] = 'failed'
                 j['error'] = 'interrupted by server restart'
@@ -879,17 +957,14 @@ def jobs_load():
 
 def jobs_save():
     tmp = JOBS_FILE + '.tmp'
-    with open(tmp, 'w') as f:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
         json.dump(JOBS, f, indent=1)
         f.flush()
         try:
             os.fsync(f.fileno())
         except OSError:
             pass
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
     os.replace(tmp, JOBS_FILE)
 
 
@@ -1113,16 +1188,48 @@ def download_filename(job, ext):
     return f"{safe or job.get('id', 'track')}.{ext}"
 
 
+ARCHIVE_LOCK = threading.Lock()
+
+
+def _archive_tmp(dst):
+    return f'{dst}.tmp-{os.getpid()}-{threading.get_ident()}'
+
+
+def _private_write(dst, text):
+    tmp = _archive_tmp(dst)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, 'w') as f:
+            f.write(text)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, dst)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def archive_copy(src, dst_dir):
     if not ARCHIVE or not os.path.isfile(src):
         return None
     dst = os.path.join(dst_dir, os.path.basename(src))
     try:
-        if (not os.path.isfile(dst)) or os.path.getsize(dst) != os.path.getsize(src):
-            tmp = dst + '.tmp'
-            shutil.copy2(src, tmp)
-            os.replace(tmp, dst)
-        return dst
+        with ARCHIVE_LOCK:
+            if ((not os.path.isfile(dst)) or os.path.getsize(dst) != os.path.getsize(src)
+                    or os.path.getmtime(dst) < os.path.getmtime(src)):
+                tmp = _archive_tmp(dst)
+                shutil.copy2(src, tmp)
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
+                os.replace(tmp, dst)
+            return dst
     except OSError as e:
         print(f'archive copy failed {src}: {e}', flush=True)
         return None
@@ -1138,11 +1245,9 @@ def archive_meta(job):
     rec['title_final'] = track_title(job)
     rec['archived_at'] = time.time()
     try:
-        path = os.path.join(ARCHIVE, 'meta', jid + '.json')
-        tmp = path + '.tmp'
-        with open(tmp, 'w') as f:
-            json.dump(rec, f, indent=1)
-        os.replace(tmp, path)
+        with ARCHIVE_LOCK:
+            path = os.path.join(ARCHIVE, 'meta', jid + '.json')
+            _private_write(path, json.dumps(rec, indent=1))
     except OSError as e:
         print(f'archive meta failed {jid}: {e}', flush=True)
 
@@ -1153,11 +1258,9 @@ def archive_snapshot():
     try:
         with JOBS_LOCK:
             snap = json.dumps(JOBS, indent=1)
-        path = os.path.join(ARCHIVE, 'jobs.json')
-        tmp = path + '.tmp'
-        with open(tmp, 'w') as f:
-            f.write(snap)
-        os.replace(tmp, path)
+        with ARCHIVE_LOCK:
+            path = os.path.join(ARCHIVE, 'jobs.json')
+            _private_write(path, snap)
     except OSError:
         pass
 
@@ -1476,12 +1579,9 @@ def radio_playlist_save(ids):
     if dropped:
         print(f'radio playlist: pruning missing jobs: {", ".join(dropped)}', flush=True)
     tmp = RADIO_PL_FILE + '.tmp'
-    with open(tmp, 'w') as f:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
         json.dump(kept, f)
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
     os.replace(tmp, RADIO_PL_FILE)
     return kept
 
@@ -1560,8 +1660,17 @@ def music_worker():
         if not job:
             continue
         job_update(jid, status='rendering', started=time.time())
-        # the mashup's cover is made at mashup time, in parallel on the image box
-        threading.Thread(target=mashup_cover_thread, args=(jid,), daemon=True).start()
+        # the mashup's cover is made at mashup time, in parallel on the image
+        # box — unless a re-roll already reserved it or the image queue is full
+        with JOBS_LOCK:
+            has_cover = JOBS.get(jid, {}).get('cover_status') in ('queued', 'rendering', 'done')
+            img_full = image_queue_full_locked()
+        if has_cover:
+            pass
+        elif img_full:
+            job_update(jid, cover_status='failed', cover_error='cover queue full')
+        else:
+            threading.Thread(target=mashup_cover_thread, args=(jid,), daemon=True).start()
         t0 = time.time()
         offline = {'hit': False}
         conn_box = {}
@@ -1809,6 +1918,12 @@ def mashup_cover_thread(jid):
             f.write(png)
         job_update(jid, cover_status='done', cover_url=f'/api/covers/{jid}.png?v={int(time.time())}',
                    cover_wall_s=round(time.time() - t0, 1), cover_bytes=len(png), cover_prompt_used=prompt)
+        # embedded APIC must follow the new cover (if the wav already exists)
+        try:
+            if os.path.isfile(os.path.join(DATA, 'audio', jid + '.wav')):
+                ensure_mp3(jid, force=True)
+        except Exception as e:
+            print(f'cover re-encode {jid} failed: {e}', flush=True)
         archive_job(jid)
         try:
             if jid in radio_playlist_load():
@@ -1846,6 +1961,9 @@ def image_worker():
 
 # ---------------------------------------------------------------- routes -----
 
+_XFF_WARNED = [False]
+
+
 class BodyRejected(Exception):
     """_body() already sent the error response (400/413/415) — abort the request
     cleanly instead of the caller dereferencing a None body."""
@@ -1857,6 +1975,7 @@ class BadRequest(Exception):
 
 class Handler(BaseHTTPRequestHandler):
     server_version = f'ai-radio/{APP_VERSION}'
+    protocol_version = 'HTTP/1.1'   # explicit keep-alive (framing/close guards live below)
     timeout = 30                    # per-socket read/write timeout (slowloris guard)
     CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
            "img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; "
@@ -1871,6 +1990,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def version_string(self):
         return self.server_version     # do not advertise the Python version
+
+    def send_error(self, code, message=None, explain=None):
+        # stdlib send_error adds Connection: close but does not set the flag;
+        # force-close so an unread body cannot be parsed as another request
+        self.close_connection = True
+        super().send_error(code, message, explain)
 
     # -- search-engine hygiene: the desk, its API and the exported player are
     # private; every response says so (meta tags alone miss JSON, mp3 and
@@ -1903,6 +2028,7 @@ class Handler(BaseHTTPRequestHandler):
         # absolute deadline for reading the request line + headers; a client
         # dribbling bytes can no longer hold a concurrency slot forever
         self._frame_public = False
+        self._body_consumed = False
         self._read_timer = threading.Timer(REQUEST_HEADER_TIMEOUT_S, self._abort_slow_read)
         self._read_timer.daemon = True
         self._read_timer.start()
@@ -1935,14 +2061,33 @@ class Handler(BaseHTTPRequestHandler):
         super().end_headers()
 
     def _client_ip(self):
-        return effective_client_ip(self.client_address[0],
-                                   self.headers.get('X-Forwarded-For', ''))
+        xff = self.headers.get('X-Forwarded-For', '')
+        xfp = self.headers.get('X-Forwarded-Proto', '')
+        if (xff or xfp) and not trusted_proxy(self.client_address[0]) and not _XFF_WARNED[0]:
+            _XFF_WARNED[0] = True
+            print(f'warning: forwarded headers from untrusted peer {self.client_address[0]} '
+                  f'ignored; set RADIO_TRUSTED_PROXIES to your proxy address if this is a proxy',
+                  flush=True)
+        return effective_client_ip(self.client_address[0], xff)
+
+    @staticmethod
+    def _hostname_of(host):
+        try:
+            return (urllib.parse.urlsplit('//' + (host or '')).hostname or '').lower()
+        except ValueError:
+            return ''
+
+    def _host_allowed(self):
+        """DNS-rebinding guard: only accept loopback names, the concrete bind
+        host, or explicitly configured RADIO_ALLOWED_HOSTS. A rebinding page
+        sends its own hostname in Host, which is not in this set."""
+        return self._hostname_of((self.headers.get('Host') or '').strip()) in ALLOWED_HOSTNAMES
 
     def _origin_allowed(self):
         """CSRF guard for state-changing POSTs: when a browser supplies an
-        Origin (or Referer), its host must match this request's Host. Requests
-        with neither header (curl, scripts, old clients) still need the
-        SameSite=Lax session cookie and are allowed."""
+        Origin (or Referer), its host must match this request's Host (or both
+        hosts must be explicitly allowed). Requests with neither header (curl,
+        scripts) still need SameSite=Lax and are allowed."""
         source = (self.headers.get('Origin') or '').strip()
         if not source:
             source = (self.headers.get('Referer') or '').strip()
@@ -1959,6 +2104,43 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return pu.netloc.lower() == host
 
+    def _body_declared(self):
+        cls = self.headers.get_all('Content-Length') or []
+        if self.headers.get_all('Transfer-Encoding'):
+            return True
+        return any((v or '').strip() not in ('', '0') for v in cls)
+
+    def _maybe_close_unread(self):
+        if self._body_declared() and not getattr(self, '_body_consumed', False):
+            self.close_connection = True
+            return True
+        return False
+
+    def _validate_framing(self):
+        """Reject ambiguous HTTP body framing (CL.0/TE smuggling) up front."""
+        tes = self.headers.get_all('Transfer-Encoding') or []
+        cls = self.headers.get_all('Content-Length') or []
+        bad = None
+        if tes:
+            bad = 'Transfer-Encoding not supported'
+        elif len(cls) > 1:
+            bad = 'multiple Content-Length headers'
+        elif cls:
+            try:
+                n = int(cls[0].strip())
+            except (TypeError, ValueError):
+                bad = 'bad Content-Length'
+            else:
+                if n < 0:
+                    bad = 'bad Content-Length'
+                elif self.command in ('GET', 'HEAD') and n != 0:
+                    bad = 'GET/HEAD requests must not carry a body'
+        if bad:
+            self.close_connection = True
+            self._json({'error': bad}, 400)
+            return False
+        return True
+
     def _text(self, body, key, default='', *, maxlen=None, strip=False):
         """Validated string field; raises BadRequest (400 JSON) on wrong type or length."""
         v = body.get(key, default)
@@ -1970,6 +2152,12 @@ class Handler(BaseHTTPRequestHandler):
             v = v.strip()
         if maxlen is not None and len(v) > maxlen:
             raise BadRequest(f'{key} too long (max {maxlen} chars)')
+        try:
+            v.encode('utf-8')
+        except UnicodeEncodeError:
+            raise BadRequest(f'{key} contains invalid characters')
+        if re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', v):
+            raise BadRequest(f'{key} contains control characters')
         return v
 
     # -- helpers
@@ -1979,10 +2167,13 @@ class Handler(BaseHTTPRequestHandler):
     def _send(self, code, body, ctype='application/json', extra=None):
         if isinstance(body, str):
             body = body.encode()
+        hdrs = dict(extra or {})
+        if self._maybe_close_unread():
+            hdrs['Connection'] = 'close'
         self.send_response(code)
         self.send_header('Content-Type', ctype)
         self.send_header('Content-Length', str(len(body)))
-        for k, v in (extra or {}).items():
+        for k, v in hdrs.items():
             self.send_header(k, v)
         self.end_headers()
         if self.command != 'HEAD':
@@ -2017,9 +2208,14 @@ class Handler(BaseHTTPRequestHandler):
         return '; Secure' if proto == 'https' else ''
 
     def _body(self):
-        raw = self.headers.get('Content-Length')
+        cls = self.headers.get_all('Content-Length') or []
+        if self.headers.get_all('Transfer-Encoding') or len(cls) > 1:
+            self.close_connection = True
+            self._json({'error': 'ambiguous request framing'}, 400)
+            raise BodyRejected()
+        raw = cls[0] if cls else None
         try:
-            n = int(raw) if raw is not None else 0
+            n = int(raw.strip()) if raw is not None else 0
         except (TypeError, ValueError):
             self.close_connection = True  # unreadable length — body can't be skipped
             self._json({'error': 'bad Content-Length'}, 400)
@@ -2035,6 +2231,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({'error': 'body too large (max 1 MiB)'}, 413)
             raise BodyRejected()
         if not n:
+            self._body_consumed = True
             return {}
         ctype = (self.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
         if ctype != 'application/json':
@@ -2052,9 +2249,15 @@ class Handler(BaseHTTPRequestHandler):
             raise BodyRejected()
         finally:
             timer.cancel()
+        if len(raw_body) < n:
+            self.close_connection = True
+            raise BodyRejected()
+        self._body_consumed = True
+        def _reject_const(x):
+            raise ValueError(f'non-finite JSON number: {x}')
         try:
-            obj = json.loads(raw_body.decode())
-        except (ValueError, UnicodeDecodeError):
+            obj = json.loads(raw_body.decode(), parse_constant=_reject_const)
+        except (ValueError, UnicodeDecodeError, RecursionError):
             self._json({'error': 'body must be JSON'}, 400)
             raise BodyRejected()
         if not isinstance(obj, dict):
@@ -2062,7 +2265,7 @@ class Handler(BaseHTTPRequestHandler):
             raise BodyRejected()
         return obj
 
-    def _file(self, path, ctype, download_name=None, cache=None):
+    def _file(self, path, ctype, download_name=None, cache=None, vary=None):
         if not os.path.isfile(path):
             return self._json({'error': 'not found'}, 404)
         size = os.path.getsize(path)
@@ -2104,10 +2307,13 @@ class Handler(BaseHTTPRequestHandler):
                 code, unsat = 200, False
         if code == 206 and start > end:  # e.g. "bytes=5-2"
             unsat = True
+        unread = self._maybe_close_unread()
         if unsat:
             self.send_response(416)
             self.send_header('Content-Range', f'bytes */{size}')
             self.send_header('Content-Length', '0')
+            if unread:
+                self.send_header('Connection', 'close')
             self.end_headers()
             return
         length = end - start + 1
@@ -2121,6 +2327,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Disposition', f'attachment; filename="{download_name}"')
         if cache:
             self.send_header('Cache-Control', cache)
+        if vary:
+            self.send_header('Vary', vary)
+        if unread:
+            self.send_header('Connection', 'close')
         self.end_headers()
         if self.command == 'HEAD':
             return  # headers only: never read the whole file for a HEAD probe
@@ -2138,6 +2348,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlsplit(self.path)
         p = u.path
+        if not self._host_allowed():
+            self.close_connection = True
+            return self._json({'error': 'invalid Host header'}, 400)
+        if not self._validate_framing():
+            return
         if p == '/robots.txt':
             return self._send(200, 'User-agent: *\nDisallow: /\n',
                               'text/plain; charset=utf-8',
@@ -2166,11 +2381,9 @@ class Handler(BaseHTTPRequestHandler):
             if not RADIO_PUBLIC and not self._authed():
                 return self._json({'error': 'auth required'}, 401)
             if p == '/radio':
-                self.send_response(302)
-                self.send_header('Location', '/radio/')
-                self.send_header('Content-Length', '0')
-                self.end_headers()
-                return
+                if RADIO_PUBLIC:
+                    self._frame_public = True
+                return self._send(302, b'', 'text/plain', {'Location': '/radio/'})
             return self._serve_radio(p)
         if not self._authed():
             return self._json({'error': 'auth required'}, 401)
@@ -2199,10 +2412,11 @@ class Handler(BaseHTTPRequestHandler):
         if p == '/api/library':
             # The finished-music set: the Library tab's and the add-picker's
             # source of truth (not /api/jobs, whose 200-newest window drops old
-            # published ids). Read-only; omits prompt/cover_prompt/label-style
-            # private fields, and does not duplicate caption/lyrics here
-            # (the public player's radio-info.json intentionally publishes
-            # caption/lyrics; see export_radio.py).
+            # published ids). Read-only; omits prompt/cover_prompt_used, and
+            # does not duplicate caption/lyrics here (the public player's
+            # radio-info.json intentionally publishes caption/lyrics; see
+            # export_radio.py). label is included because it is the queue
+            # display title, not a secret.
             with JOBS_LOCK:
                 done = [j for j in JOBS.values()
                         if j.get('kind') == 'music' and j.get('status') == 'done']
@@ -2230,6 +2444,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(snap)
         if p == '/api/catalog':
             refresh_art()  # art lands on disk mid-provision: serve the live dir
+            refresh_meta()
             artists = [{k: a.get(k) for k in ('artist', 'slug', 'style', 'entries', 'unique_titles',
                                               'family', 'voice', 'instruments', 'groove', 'color', 'mix',
                                               'review', 'edit', 'links', 'about', 'members', 'mbid')} | {'has_art': a['slug'] in CATALOG['art']}
@@ -2238,6 +2453,7 @@ class Handler(BaseHTTPRequestHandler):
                                'n_art': len(CATALOG['art'])})
         if p.startswith('/api/artist/'):
             refresh_art()
+            refresh_meta()
             name = urllib.parse.unquote(p[len('/api/artist/'):])
             rec = next((a for a in CATALOG['artists'] if a['artist'] == name), None)
             if rec is None:
@@ -2300,15 +2516,25 @@ class Handler(BaseHTTPRequestHandler):
             base = os.path.basename(p)
             jid = base[:-4]
             wav = os.path.join(DATA, 'audio', jid + '.wav')
+            mp3 = os.path.join(DATA, 'audio', jid + '.mp3')
+            with JOBS_LOCK:
+                job_snap = copy.deepcopy(JOBS.get(jid) or {})
+            if base.endswith('.mp3'):
+                if not os.path.isfile(mp3):
+                    if not os.path.isfile(wav):
+                        return self._json({'error': 'not found'}, 404)
+                    try:
+                        mp3 = ensure_mp3(jid)
+                    except Exception as e:
+                        return self._json({'error': f'mp3 encode failed: {e}'}, 500)
+                # an already-encoded MP3 stays downloadable even if the WAV
+                # was pruned to reclaim disk space
+                return self._file(mp3, 'audio/mpeg', download_name=download_filename(job_snap, 'mp3'), cache='private, max-age=86400')
+            if not base.endswith('.wav'):
+                return self._json({'error': 'not found'}, 404)
             if not os.path.isfile(wav):
                 return self._json({'error': 'not found'}, 404)
-            if base.endswith('.mp3'):
-                try:
-                    mp3 = ensure_mp3(jid)
-                except Exception as e:
-                    return self._json({'error': f'mp3 encode failed: {e}'}, 500)
-                return self._file(mp3, 'audio/mpeg', download_name=download_filename(JOBS.get(jid) or {}, 'mp3'), cache='private, max-age=86400')
-            return self._file(wav, 'audio/wav', download_name=download_filename(JOBS.get(jid) or {}, 'wav'), cache='private, max-age=86400')
+            return self._file(wav, 'audio/wav', download_name=download_filename(job_snap, 'wav'), cache='private, max-age=86400')
         if p.startswith('/api/covers/'):
             jid = os.path.basename(p)[:-4]
             return self._file(os.path.join(DATA, 'covers', jid + '.png'), 'image/png',
@@ -2317,10 +2543,12 @@ class Handler(BaseHTTPRequestHandler):
         if p == '/api/jobs' or p.startswith('/api/jobs/'):
             if p.startswith('/api/jobs/'):
                 jid = p[len('/api/jobs/'):]
-                j = JOBS.get(jid)
+                with JOBS_LOCK:
+                    j = copy.deepcopy(JOBS.get(jid))
                 return self._json(j or {'error': 'not found'}, 200 if j else 404)
             with JOBS_LOCK:
-                all_jobs = sorted(JOBS.values(), key=lambda j: -j['created'])
+                all_jobs = [copy.deepcopy(j) for j in
+                            sorted(JOBS.values(), key=lambda j: -j['created'])]
             qs = urllib.parse.parse_qs(u.query)
             if qs.get('meta', [''])[0] in ('1', 'true', 'yes'):
                 total = len(all_jobs)
@@ -2377,7 +2605,15 @@ class Handler(BaseHTTPRequestHandler):
         ct = self.RADIO_CT.get(ext)
         if ct is None:
             return self._json({'error': 'not found'}, 404)
-        cache = 'public, max-age=86400' if ext in ('.mp3', '.png', '.jpg', '.woff2', '.svg') else 'no-cache'
+        relnorm = os.path.relpath(full, root).replace(os.sep, '/')
+        if not RADIO_PUBLIC:
+            # authenticated player: never store in a shared/public cache
+            return self._file(full, ct, cache='private, no-store', vary='Cookie')
+        if relnorm.startswith('assets/covers/'):
+            # covers can be re-rolled in place under the same filename
+            cache = 'no-cache'
+        else:
+            cache = 'public, max-age=86400' if ext in ('.mp3', '.png', '.jpg', '.woff2', '.svg') else 'no-cache'
         return self._file(full, ct, cache=cache)
 
     # -- HEAD
@@ -2393,23 +2629,36 @@ class Handler(BaseHTTPRequestHandler):
     # -- POST
     def do_POST(self):
         p = urllib.parse.urlsplit(self.path).path
+        if not self._host_allowed():
+            self.close_connection = True
+            return self._json({'error': 'invalid Host header'}, 400)
+        if not self._validate_framing():
+            return
         if not self._origin_allowed():
             return self._json({'error': 'cross-origin request refused'}, 403)
         if p == '/api/login':
-            ip = self._client_ip()
-            if not login_attempt(ip):
-                return self._json({'error': 'too many attempts'}, 429,
-                                  extra={'Retry-After': str(LOGIN_WINDOW_S)})
+            # validate the body BEFORE reserving a throttle attempt: junk
+            # content-types / malformed JSON must not lock a client out
             try:
                 body = self._body()
                 pw = body.get('password', '') if isinstance(body, dict) else ''
             except BodyRejected:
                 return
+            if not PASSWORD:
+                return self._json({'ok': True})
+            ip = self._client_ip()
+            if not login_attempt(ip):
+                return self._json({'error': 'too many attempts'}, 429,
+                                  extra={'Retry-After': str(LOGIN_WINDOW_S)})
             if not isinstance(pw, str):
                 pw = ''
+            try:
+                pw_bytes = pw.encode('utf-8')
+            except UnicodeEncodeError:
+                pw_bytes = b''
             # compare UTF-8 bytes: str compare_digest raises TypeError on
             # non-ASCII input and on non-string JSON values
-            if PASSWORD and secrets.compare_digest(pw.encode('utf-8'), PASSWORD.encode('utf-8')):
+            if secrets.compare_digest(pw_bytes, PASSWORD.encode('utf-8')):
                 login_clear(ip)
                 tok = secrets.token_hex(16)
                 with SESSIONS_LOCK:
@@ -2420,21 +2669,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, '{}', extra={
                     'Cache-Control': 'no-store',
                     'Set-Cookie': f'{SESSION_COOKIE}={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_S}{self._cookie_flags()}'})
-            if not PASSWORD:
-                login_clear(ip)
-                return self._json({'ok': True})
             return self._json({'error': 'bad password'}, 401)
         if p == '/api/logout':
-            if self.headers.get('Content-Length') not in (None, '0'):
+            if self._body_declared():
                 try:
                     self._body()
                 except BodyRejected:
                     return
             tok = self._cookie_value()
+            removed = False
             if tok:
                 with SESSIONS_LOCK:
-                    SESSIONS.pop(tok, None)
-                sessions_save()
+                    if tok in SESSIONS:
+                        SESSIONS.pop(tok, None)
+                        removed = True
+                if removed:
+                    sessions_save()
             return self._send(200, '{}', extra={
                 'Cache-Control': 'no-store',
                 'Set-Cookie': f'{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{self._cookie_flags()}'})
@@ -2527,15 +2777,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({'lyrics': lyrics_draft(a, b, lead), 'source': 'draft', 'error': str(e)})
         if p.startswith('/api/jobs/') and p.endswith('/cover') and p != '/api/jobs/cover':
             jid = p[len('/api/jobs/'):-len('/cover')]
-            job = JOBS.get(jid)
-            if not job or job.get('kind') != 'music' or not job.get('a') or not job.get('b'):
-                return self._json({'error': 'not found'}, 404)
-            if job.get('cover_status') in ('queued', 'rendering'):
-                return self._json({'error': 'cover is already being drawn'}, 409)
-            if image_queue_full():
-                return self._json({'error': f'cover queue full ({MAX_IMAGE_QUEUE} active) — wait for a cover to finish'}, 429)
-            job_update(jid, cover_status='queued', cover_error=None,
-                       cover_seed=secrets.randbelow(1000000))
+            # check + reserve atomically: concurrent POSTs must not both start
+            # a cover render for the same job
+            with JOBS_LOCK:
+                job = JOBS.get(jid)
+                if not job or job.get('kind') != 'music' or not job.get('a') or not job.get('b'):
+                    return self._json({'error': 'not found'}, 404)
+                if job.get('cover_status') in ('queued', 'rendering'):
+                    return self._json({'error': 'cover is already being drawn'}, 409)
+                if image_queue_full_locked():
+                    return self._json({'error': f'cover queue full ({MAX_IMAGE_QUEUE} active) — wait for a cover to finish'}, 429)
+                job.update(cover_status='queued', cover_error=None,
+                           cover_seed=secrets.randbelow(1000000))
+                jobs_save()
             threading.Thread(target=mashup_cover_thread, args=(jid,), daemon=True).start()
             return self._json({'ok': True})
         if p == '/api/artists/add':
@@ -2581,8 +2835,6 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=_add_artist_thread, args=(rec, name, hint), daemon=True).start()
             return self._json({'ok': True, 'id': rec['id'], 'name': name})
         if p == '/api/jobs/music':
-            if music_queue_full():
-                return self._json({'error': f'music queue full ({MAX_MUSIC_QUEUE} active) — wait for a render to finish'}, 429)
             caption = self._text(body, 'caption', strip=True, maxlen=4000)
             if not caption:
                 return self._json({'error': 'caption required'}, 400)
@@ -2601,54 +2853,69 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({'error': 'duration_sec must be 15-600'}, 400)
             try:
                 steps = int(body.get('steps', 15))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 steps = 0
             if not (1 <= steps <= 60):
                 return self._json({'error': 'steps must be 1-60'}, 400)
             try:
                 seed = int(body.get('seed', 42))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return self._json({'error': 'seed must be an integer'}, 400)
             if not (0 <= seed <= 0xFFFFFFFF):
                 return self._json({'error': 'seed must be 0-4294967295'}, 400)
-            jid = job_new('music', {
-                'caption': caption, 'lyrics': lyrics,
-                'duration_sec': dur, 'seed': seed,
-                'steps': steps,
-                'label': label, 'a': a, 'b': b,
-                'lead': lead})
-            MUSIC_Q.append(jid)
+            with CREATE_LOCK:
+                if music_queue_full():
+                    return self._json({'error': f'music queue full ({MAX_MUSIC_QUEUE} active) — wait for a render to finish'}, 429)
+                jid = job_new('music', {
+                    'caption': caption, 'lyrics': lyrics,
+                    'duration_sec': dur, 'seed': seed,
+                    'steps': steps,
+                    'label': label, 'a': a, 'b': b,
+                    'lead': lead})
+                MUSIC_Q.append(jid)
             return self._json({'job_id': jid})
         if p == '/api/covers/delete':
             jid = self._text(body, 'id', strip=True, maxlen=80)
-            job = JOBS.get(jid)
-            if not job:
-                return self._json({'error': 'not found'}, 404)
-            if job.get('kind') == 'cover':
-                with JOBS_LOCK:
+            is_music = False
+            with JOBS_LOCK:
+                job = JOBS.get(jid)
+                if not job:
+                    return self._json({'error': 'not found'}, 404)
+                if job.get('kind') == 'cover':
                     JOBS.pop(jid, None)
                     jobs_save()
-            elif job.get('kind') == 'music':
-                with JOBS_LOCK:
+                elif job.get('kind') == 'music':
+                    if job.get('cover_status') in ('queued', 'rendering'):
+                        return self._json({'error': 'cover is still being drawn'}, 409)
+                    is_music = True
                     for k in ('cover_status', 'cover_url', 'cover_bytes', 'cover_wall_s',
                               'cover_started', 'cover_prompt_used', 'cover_error'):
-                        JOBS[jid].pop(k, None)
+                        job.pop(k, None)
                     jobs_save()
-            else:
-                return self._json({'error': 'not a cover'}, 400)
+                else:
+                    return self._json({'error': 'not a cover'}, 400)
             try:
                 os.remove(os.path.join(DATA, 'covers', jid + '.png'))
             except FileNotFoundError:
                 pass
+            if is_music:
+                try:
+                    if os.path.isfile(os.path.join(DATA, 'audio', jid + '.wav')):
+                        ensure_mp3(jid, force=True)
+                except Exception as e:
+                    print(f'cover delete re-encode {jid} failed: {e}', flush=True)
+                with RADIO_LOCK:
+                    if jid in radio_playlist_load():
+                        radio_schedule_export([jid])
             return self._json({'ok': True})
         if p == '/api/jobs/delete':
             jid = self._text(body, 'id', strip=True, maxlen=80)
-            job = JOBS.get(jid)
-            if not job:
-                return self._json({'error': 'not found'}, 404)
-            if job.get('status') in ('queued', 'rendering'):
-                return self._json({'error': 'job is still active — wait for it to finish'}, 400)
             with JOBS_LOCK:
+                job = JOBS.get(jid)
+                if not job:
+                    return self._json({'error': 'not found'}, 404)
+                if job.get('status') in ('queued', 'rendering'):
+                    return self._json({'error': 'job is still active — wait for it to finish'}, 400)
                 JOBS.pop(jid, None)
                 jobs_save()
             for fn in (os.path.join(DATA, 'audio', jid + '.wav'),
@@ -2665,8 +2932,6 @@ class Handler(BaseHTTPRequestHandler):
                     radio_schedule_export([jid])
             return self._json({'ok': True})
         if p == '/api/jobs/cover':
-            if image_queue_full():
-                return self._json({'error': f'cover queue full ({MAX_IMAGE_QUEUE} active) — wait for a cover to finish'}, 429)
             a_slug = self._text(body, 'a_slug', strip=True, maxlen=120)
             b_slug = self._text(body, 'b_slug', strip=True, maxlen=120)
             if not a_slug or not b_slug:
@@ -2678,17 +2943,20 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 cseed = int(body.get('seed', 42))
                 csteps = int(body.get('steps', 16))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return self._json({'error': 'seed and steps must be integers'}, 400)
             if not (0 <= cseed <= 0xFFFFFFFF):
                 return self._json({'error': 'seed must be 0-4294967295'}, 400)
             if not (1 <= csteps <= 60):
                 return self._json({'error': 'steps must be 1-60'}, 400)
-            jid = job_new('cover', {
-                'a_slug': a_slug, 'b_slug': b_slug,
-                'prompt': prompt[:600],
-                'seed': cseed, 'steps': csteps})
-            IMAGE_Q.append(jid)
+            with CREATE_LOCK:
+                if image_queue_full():
+                    return self._json({'error': f'cover queue full ({MAX_IMAGE_QUEUE} active) — wait for a cover to finish'}, 429)
+                jid = job_new('cover', {
+                    'a_slug': a_slug, 'b_slug': b_slug,
+                    'prompt': prompt[:600],
+                    'seed': cseed, 'steps': csteps})
+                IMAGE_Q.append(jid)
             return self._json({'job_id': jid})
         return self._json({'error': 'not found'}, 404)
 
@@ -2735,6 +3003,12 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
                 pass
             raise
 
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+            return   # routine client abort (seek/navigate away from streamed audio)
+        super().handle_error(request, client_address)
+
     def process_request_thread(self, request, client_address):
         try:
             super().process_request_thread(request, client_address)
@@ -2743,9 +3017,13 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
 
 def main():
+    err = bind_security_error(RADIO_HOST, PASSWORD, RADIO_ALLOW_OPEN)
+    if err:
+        print('ERROR: ' + err, flush=True)
+        return 2
     jobs_load()
     # jobs that were still queued when the server stopped keep their place
-    for j in sorted(JOBS.values(), key=lambda x: x['created']):
+    for j in sorted(JOBS.values(), key=lambda x: x.get('created') or 0):
         if j.get('status') == 'queued':
             (MUSIC_Q if j.get('kind') == 'music' else IMAGE_Q).append(j['id'])
     threading.Thread(target=music_worker, daemon=True).start()
@@ -2764,10 +3042,6 @@ def main():
                 except Exception:
                     pass
         threading.Thread(target=_cover_backfill, daemon=True).start()
-    err = bind_security_error(RADIO_HOST, PASSWORD, RADIO_ALLOW_OPEN)
-    if err:
-        print('ERROR: ' + err, flush=True)
-        return
     srv = BoundedThreadingHTTPServer((RADIO_HOST, PORT), Handler)
     # First-run provisioning resumes on boot ONLY when a run was in flight
     # (crash/restart mid-run); otherwise it is user-triggered from the UI.
@@ -2781,4 +3055,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

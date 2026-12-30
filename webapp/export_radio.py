@@ -73,8 +73,17 @@ def job_title(job: dict) -> str:
 def track_filename(job: dict, index: int = 0) -> str:
     # stable and order-independent: the job id, not the playlist position.
     # `index` is kept for call-site compatibility and deliberately ignored.
+    jid = str(job.get('id') or '')
+    if not JOB_ID_RE.fullmatch(jid):
+        raise ExportError(f'refusing to export invalid job id {jid!r}')
     t = _UNSAFE.sub('', job_title(job)).replace(' ', '-').strip('-')
-    return f'{job["id"]} - {t or "untitled"}.mp3'
+    stem = f'{jid} - {t or "untitled"}'
+    # keep the filename well under the 255-byte filesystem limit (multibyte
+    # labels can otherwise wedge every export with ENAMETOOLONG)
+    raw = stem.encode('utf-8')
+    if len(raw) > 180:
+        stem = raw[:180].decode('utf-8', 'ignore').rstrip('- .')
+    return f'{stem}.mp3'
 
 
 def _load_jobs(data_dir: str) -> dict:
@@ -183,9 +192,14 @@ def export(job_ids, data_dir: str, catalog_dir: str, radio_dir: str) -> dict:
         cover = './assets/reactor.jpg'
         cover_src = os.path.join(data_dir, 'covers', jid + '.png')
         if os.path.isfile(cover_src):
-            _atomic_copy(cover_src, os.path.join(covers_dir, jid + '.png'))
+            dst_cover = os.path.join(covers_dir, jid + '.png')
+            _atomic_copy(cover_src, dst_cover)
             keep_covers.add(jid)
-            cover = f'./assets/covers/{jid}.png'
+            try:
+                stamp = int(os.path.getmtime(dst_cover))
+            except OSError:
+                stamp = int(time.time())
+            cover = f'./assets/covers/{jid}.png?v={stamp}'
         entries.append({
             'title': title,
             'artist': _artist_string(job, resolver),
@@ -197,7 +211,9 @@ def export(job_ids, data_dir: str, catalog_dir: str, radio_dir: str) -> dict:
         })
         # public player metadata only (caption/lyrics are intentional; see docstring)
         info_tracks.append({
-            'src': f'tracks/{fname}',
+            # same quoted form as playlist.js so literal '%XX' in a title
+            # decodes to the same key in both player-info.js and radio_info.py
+            'src': urllib.parse.quote(f'./tracks/{fname}'),
             'job_id': jid,
             'title': title,
             'lead': job.get('lead') or '',

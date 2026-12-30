@@ -11,8 +11,8 @@ What it does for a new artist name:
      falling back to the iTunes Search API (artworkUrl100 upscaled to 600px).
   3. Reference tracks: best-effort from the iTunes Search API (entity=song).
   4. Caption/description: qwen4 (LLM_API) writes a 200-450 char ACE-Music
-     caption following ace_prompts/CAPTION_SPEC.md; its style words and trait
-     axes become the artist record's style/family/instruments/voice/... fields.
+     caption; its style words and trait axes become the artist record's
+     style/family/instruments/voice/... fields.
   5. Writes art/<slug>.jpg, appends to fusion/artists.jsonl + tracks.jsonl,
      recomputes fusion/pairings.jsonl with the same algorithm as
      fusion/build.py, and refreshes the csv mirrors (artists.csv, tracks.csv).
@@ -593,21 +593,32 @@ def read_meta(fusion_dir):
     return out
 
 
+def _tmp_name(path):
+    return f'{path}.tmp-{os.getpid()}-{threading.get_ident()}-{os.urandom(2).hex()}'
+
+
+def _atomic_write_text(path, text):
+    tmp = _tmp_name(path)
+    try:
+        with open(tmp, 'w') as f:
+            f.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
 def write_meta(fusion_dir, records):
-    """Atomic rewrite of the whole sidecar (tmp + os.replace)."""
-    tmp = meta_path(fusion_dir) + '.tmp'
-    with open(tmp, 'w') as f:
-        for r in records:
-            f.write(json.dumps(r, ensure_ascii=False) + '\n')
-    os.replace(tmp, meta_path(fusion_dir))
+    """Atomic rewrite of the whole sidecar (unique tmp + os.replace)."""
+    _atomic_write_text(meta_path(fusion_dir),
+                       ''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in records))
 
 
 def write_jsonl(path, rows):
-    tmp = path + '.tmp'
-    with open(tmp, 'w') as f:
-        for r in rows:
-            f.write(json.dumps(r, ensure_ascii=False) + '\n')
-    os.replace(tmp, path)
+    _atomic_write_text(path, ''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows))
 
 
 def write_csv(path, rows):
@@ -618,14 +629,14 @@ def write_csv(path, rows):
         for k in r:
             if k not in fields:
                 fields.append(k)
-    tmp = path + '.tmp'
-    with open(tmp, 'w', newline='') as g:
-        w = csv.DictWriter(g, fieldnames=fields)
-        w.writeheader()
-        for r in rows:
-            w.writerow({k: json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else r.get(k, '')
-                        for k, v in r.items()} | {k: '' for k in fields if k not in r})
-    os.replace(tmp, path)
+    import io
+    buf = io.StringIO(newline='')
+    w = csv.DictWriter(buf, fieldnames=fields)
+    w.writeheader()
+    for r in rows:
+        w.writerow({k: json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else r.get(k, '')
+                    for k, v in r.items()} | {k: '' for k in fields if k not in r})
+    _atomic_write_text(path, buf.getvalue())
 
 
 # --------------------------------------------------------------------- main
@@ -794,15 +805,27 @@ def add_artist(catalog_dir, name, hint='', llm_api=None, llm_model=None, log=Non
         emit('catalog', 'done', f'{len(pairs)} pairings')
 
         # 6. link sidecar (fusion/artist_meta.jsonl), same fetch as backfill
+        #    plus the stored 'about' writeup: without it the setup coverage
+        #    check reports the new artist as incomplete and shows the backfill
+        #    banner after every add.
         emit('links', 'running')
+        link_error = None
         try:
             log('links: musicbrainz url-rels + wikidata')
             meta_res = fetch_links(name, mbid, allow_search=False, fast=True)
+        except Exception as e:
+            link_error = e
+            meta_res = {'mbid': '', 'links': {}, 'mb_status': 'error'}
+            log(f'link fetch failed: {e}')
+        try:
             members = []
             if ',' in name:
                 for comp in [c.strip() for c in name.split(',') if c.strip()]:
                     time.sleep(1.1)
-                    m = fetch_links(comp, fast=True)
+                    try:
+                        m = fetch_links(comp, fast=True)
+                    except Exception:
+                        m = {'mbid': '', 'links': {}, 'mb_status': 'error'}
                     members.append({
                         'artist': comp,
                         'mbid': m.get('mbid') or '',
@@ -830,14 +853,37 @@ def add_artist(catalog_dir, name, hint='', llm_api=None, llm_model=None, log=Non
                 for k in ('score', 'type', 'disambig', 'ambiguous'):
                     if meta_res.get(k) is not None:
                         sidecar[k] = meta_res[k]
+                import write_about
+                if not (sidecar.get('about') or '').strip():
+                    about, about_src = write_about.write_one(
+                        name,
+                        lambda: write_about.record_info(name, sidecar, rec),
+                        lambda: write_about.derived_record_about(name, sidecar, rec),
+                        llm_api, llm_model)
+                    sidecar['about'] = about
+                    sidecar['about_source'] = about_src
+                    log(f'about: {about_src} ({len(about)} ch)')
+                for m in members:
+                    if not (m.get('about') or '').strip():
+                        mname = m['artist']
+                        about, about_src = write_about.write_one(
+                            mname,
+                            lambda mname=mname, m=m: write_about.member_info(mname, name, rec),
+                            lambda mname=mname, m=m: write_about.derived_member_about(mname, name, rec),
+                            llm_api, llm_model, write_about.MEMBER_INSTRUCTION)
+                        m['about'] = about
+                        m['about_source'] = about_src
                 meta[name] = sidecar
                 write_meta(fusion, list(meta.values()))
                 log(f'links: {meta_res.get("mb_status")} '
                     f'({", ".join(k for k in sidecar["links"] if sidecar["links"][k]) or "no links"})')
-            emit('links', 'done', f'links: {meta_res.get("mb_status")}')
+            if link_error is not None:
+                emit('links', 'skipped', f'link fetch failed: {link_error}')
+            else:
+                emit('links', 'done', f'links: {meta_res.get("mb_status")}')
         except Exception as e:
-            log(f'link fetch failed: {e}')
-            emit('links', 'skipped', f'link fetch failed: {e}')
+            log(f'links/about sidecar failed: {e}')
+            emit('links', 'skipped', f'links/about failed: {e}')
 
     log('done')
     return {'artist': rec, 'art': f'/art/{slug_name}.jpg' if art_source else None,

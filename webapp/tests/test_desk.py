@@ -45,6 +45,7 @@ Python 3.9 stdlib only.
 """
 import base64
 import json
+import socket
 import os
 import subprocess
 import sys
@@ -258,7 +259,7 @@ class DeskTests(unittest.TestCase):
         self.assertEqual(e1['src'],
                          urllib.parse.quote(
                              './tracks/20260101-120000-abcdef - Synthetic-Song.mp3'))
-        self.assertEqual(e1['cover'], f'./assets/covers/{jid1}.png')
+        self.assertRegex(e1['cover'], rf'^\./assets/covers/{jid1}\.png\?v=\d+$')
         self.assertEqual(e2['title'], 'The Cog is Dead × The Stupendium')
         self.assertEqual(e2['cover'], './assets/reactor.jpg')  # no cover -> fallback
 
@@ -284,11 +285,17 @@ class DeskTests(unittest.TestCase):
         self.assertEqual(len(doc['tracks']), 2)
         for i, (e, t) in enumerate(zip(entries, doc['tracks'])):
             # the player's norm rule: decodeURIComponent, then drop leading './'
-            norm = urllib.parse.unquote(e['src'])
-            self.assertTrue(norm.startswith('./tracks/'))
-            self.assertEqual(t['src'], norm[2:],
+            def player_norm(src):
+                s = urllib.parse.unquote(src)
+                return s[2:] if s.startswith('./') else s
+            self.assertTrue(urllib.parse.unquote(e['src']).startswith('./tracks/'))
+            self.assertEqual(player_norm(t['src']), player_norm(e['src']),
                              f'track {i}: radio-info src does not match the '
-                             'playlist src under the player\'s norm rule')
+                             'playlist src under the player norm rule')
+            # literal percent sequences in a title must match too
+            dec_t = urllib.parse.unquote(t['src'])
+            self.assertEqual(dec_t[2:] if dec_t.startswith('./') else dec_t,
+                             player_norm(e['src']))
             self.assertEqual(t['job_id'], [jid1, jid2][i])
             for priv in ('label', 'prompt', 'cover_prompt_used'):
                 self.assertNotIn(priv, t, f'private job field {priv!r} leaked into radio-info.json')
@@ -663,6 +670,12 @@ class DeskTests(unittest.TestCase):
                                   {'a': 'x', 'b': 'y'}, cookie=COOKIE, headers=hdr)
             self.assertEqual(st, 403, f'{hdr} -> HTTP {st} {body[:100]!r}')
             self.assertIn('cross-origin', json.loads(body).get('error', ''))
+        # same hostname on a different port is a different origin (and
+        # same-site cookies are still sent) -> refused
+        st, _, body = request('POST', '/api/fusion/suggest',
+                              {'a': 'x', 'b': 'y'}, cookie=COOKIE,
+                              headers={'Origin': f'{origin.scheme}://{origin.hostname}:1'})
+        self.assertEqual(st, 403, body[:120])
         # the matching Origin and matching Referer are both accepted
         st, _, body = request('POST', '/api/fusion/suggest',
                               {'a': 'x', 'b': 'y'}, cookie=COOKIE,
@@ -726,6 +739,164 @@ class DeskTests(unittest.TestCase):
                              'X-Forwarded-For': '203.0.113.77'},
                             cookie=None)
         self.assertEqual(st, 415, body[:120])
+        for _ in range(5):
+            st, _, _ = request('POST', '/api/login', {'password': 'wrong'},
+                               headers={'X-Forwarded-For': '203.0.113.77'})
+            self.assertEqual(st, 401, 'the 415 must not consume one of the 5 guesses')
+        st, _, _ = request('POST', '/api/login', {'password': 'wrong'},
+                           headers={'X-Forwarded-For': '203.0.113.77'})
+        self.assertEqual(st, 429)
+
+    def test_22_http_framing_host_and_keepalive(self):
+        u = urllib.parse.urlsplit(BASE)
+        host_hdr = u.netloc
+
+        def raw_exchange(payload, timeout=3.0):
+            s = socket.create_connection((u.hostname, u.port or 80), timeout=timeout)
+            try:
+                s.sendall(payload)
+                s.settimeout(1.0)
+                data = b''
+                while True:
+                    try:
+                        chunk = s.recv(65536)
+                    except socket.timeout:
+                        break
+                    if not chunk:
+                        break
+                    data += chunk
+                return data
+            finally:
+                s.close()
+
+        smuggled = f'GET /robots.txt HTTP/1.1\r\nHost: {host_hdr}\r\n\r\n'.encode()
+        # cross-origin POST with a body: rejected 403 AND the unread body must
+        # not be parsed as a second request on the same connection
+        body = b'{"a":"x","b":"y"}'
+        payload = (f'POST /api/fusion/suggest HTTP/1.1\r\nHost: {host_hdr}\r\n'
+                   f'Origin: https://evil.example\r\nContent-Type: application/json\r\n'
+                   f'Content-Length: {len(body)}\r\n\r\n').encode() + body
+        resp = raw_exchange(payload)
+        self.assertTrue(resp.startswith(b'HTTP/1.1 403'), resp[:120])
+        self.assertNotIn(b'Disallow:', resp, 'smuggled second request was served')
+        self.assertEqual(resp.count(b'HTTP/1.'), 1, resp[:400])
+
+        # positive keep-alive: two consumed GETs on one HTTP/1.1 connection
+        # get two responses (the framing guards are live now, not masked by
+        # an HTTP/1.0 close-per-request server)
+        two = (f'GET /api/me HTTP/1.1\r\nHost: {host_hdr}\r\n\r\n'
+               f'GET /api/me HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n').encode()
+        resp = raw_exchange(two)
+        self.assertEqual(resp.count(b'HTTP/1.1 200'), 2, resp[:300])
+
+        # unauthenticated authenticated-route POST with body: 401 and close
+        payload = (f'POST /api/fusion/suggest HTTP/1.1\r\nHost: {host_hdr}\r\n'
+                   f'Content-Type: application/json\r\n'
+                   f'Content-Length: {len(smuggled)}\r\n\r\n').encode() + smuggled
+        resp = raw_exchange(payload)
+        self.assertIn(b'401', resp.split(b'\r\n', 1)[0], resp[:120])
+        self.assertNotIn(b'Disallow:', resp)
+        self.assertEqual(resp.count(b'HTTP/1.'), 1)
+
+        # GET with a body is refused and closed
+        payload = (f'GET /robots.txt HTTP/1.1\r\nHost: {host_hdr}\r\n'
+                   f'Content-Length: {len(smuggled)}\r\n\r\n').encode() + smuggled
+        resp = raw_exchange(payload)
+        self.assertIn(b'400', resp.split(b'\r\n', 1)[0], resp[:120])
+        self.assertNotIn(b'Disallow:', resp)
+        self.assertEqual(resp.count(b'HTTP/1.'), 1)
+
+        # duplicate Content-Length / Transfer-Encoding are refused
+        for extra in (b'Content-Length: 2\r\nContent-Length: 2\r\n',
+                      b'Transfer-Encoding: chunked\r\n'):
+            payload = (f'POST /api/login HTTP/1.1\r\nHost: {host_hdr}\r\n'.encode() +
+                       extra + b'Content-Type: application/json\r\n\r\n{}')
+            resp = raw_exchange(payload)
+            self.assertIn(b'400', resp.split(b'\r\n', 1)[0], resp[:160])
+
+        # DNS-rebinding guard: foreign Host is refused on GET and POST
+        for payload in (f'GET /api/me HTTP/1.1\r\nHost: evil.example\r\n\r\n'.encode(),
+                        f'POST /api/login HTTP/1.1\r\nHost: evil.example\r\n'
+                        f'Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}'.encode()):
+            resp = raw_exchange(payload)
+            self.assertIn(b'400', resp.split(b'\r\n', 1)[0], resp[:160])
+            self.assertIn(b'Host', resp)
+
+    def test_23_malformed_json_and_control_fields(self):
+        # lone surrogate password must return 401 JSON, not drop the socket
+        st, _, body = request('POST', '/api/login', {'password': '\ud800'},
+                              headers={'X-Forwarded-For': '203.0.113.88'})
+        self.assertEqual(st, 401, body[:120])
+        self.assertEqual(json.loads(body).get('error'), 'bad password')
+        # Infinity (allowed by Python's json parser by default) is rejected as JSON
+        st, _, body = request('POST', '/api/jobs/music',
+                              {'caption': 'x', 'steps': float('inf')}, cookie=COOKIE)
+        self.assertEqual(st, 400, body[:120])
+        self.assertIsInstance(json.loads(body).get('error'), str)
+        # NUL/control characters cannot reach ffmpeg metadata
+        st, _, body = request('POST', '/api/jobs/music',
+                              {'caption': 'x', 'label': 'bad\u0000label'}, cookie=COOKIE)
+        self.assertEqual(st, 400, body[:120])
+        self.assertIn('control', json.loads(body).get('error', ''))
+
+    def test_24_cover_delete_reexports_public_station(self):
+        self.assertIsNotNone(self.JID, 'test_04 did not render a job')
+        # make sure it is published and the export has finished
+        st, _, _ = request('POST', '/api/radio/publish',
+                           {'id': self.JID, 'action': 'add'}, cookie=COOKIE)
+        self.assertEqual(st, 200)
+        for _ in range(40):
+            st, _, body = request('GET', '/api/radio/playlist', cookie=COOKIE)
+            if st == 200 and not json.loads(body).get('exporting'):
+                break
+            time.sleep(0.25)
+        playlist_path = os.path.join(SCRATCH, 'radio', 'playlist.js')
+        cover_file = os.path.join(SCRATCH, 'radio', 'assets', 'covers', self.JID + '.png')
+        # wait for the job's cover (test_20 may have kicked a re-roll)
+        for _ in range(40):
+            st, _, body = request('GET', '/api/jobs/' + self.JID, cookie=COOKIE)
+            j = json.loads(body)
+            if j.get('cover_status') not in ('queued', 'rendering'):
+                break
+            time.sleep(0.25)
+        if not os.path.isfile(cover_file):
+            # no cover was generated in this environment; still assert the
+            # delete endpoint succeeds and the public playlist stays coverless
+            st, _, _ = request('POST', '/api/covers/delete', {'id': self.JID}, cookie=COOKIE)
+            self.assertIn(st, (200, 409))
+            return
+        self.assertIn(self.JID, open(playlist_path, encoding='utf-8').read())
+        self.assertIn(f'assets/covers/{self.JID}.png', open(playlist_path, encoding='utf-8').read())
+        st, _, body = request('POST', '/api/covers/delete', {'id': self.JID}, cookie=COOKIE)
+        self.assertEqual(st, 200, body[:120])
+        for _ in range(40):
+            st, _, body = request('GET', '/api/radio/playlist', cookie=COOKIE)
+            if st == 200 and not json.loads(body).get('exporting'):
+                break
+            time.sleep(0.25)
+        self.assertFalse(os.path.isfile(cover_file),
+                         'deleted cover still exported under /radio/')
+        self.assertNotIn(f'assets/covers/{self.JID}.png',
+                         open(playlist_path, encoding='utf-8').read())
+        # the downloadable/exported MP3 must not keep the deleted cover as APIC
+        tracks_dir = os.path.join(SCRATCH, 'radio', 'tracks')
+        mp3s = [fn for fn in os.listdir(tracks_dir) if fn.startswith(self.JID + ' - ')]
+        if mp3s:
+            with open(os.path.join(tracks_dir, mp3s[0]), 'rb') as f:
+                self.assertNotIn(b'APIC', f.read(200000),
+                                 'deleted cover still embedded in the exported MP3')
+
+    def test_25_mp3_download_survives_pruned_wav(self):
+        self.assertIsNotNone(self.JID, 'test_04 did not render a job')
+        st, _, body = request('GET', f'/api/audio/{self.JID}.mp3', cookie=COOKIE)
+        self.assertEqual(st, 200, f'first mp3 request HTTP {st}')
+        self.assertGreater(len(body), 100)
+        wav = os.path.join(SCRATCH, 'data', 'audio', self.JID + '.wav')
+        if os.path.isfile(wav):
+            os.remove(wav)
+        st, _, body = request('GET', f'/api/audio/{self.JID}.mp3', cookie=COOKIE)
+        self.assertEqual(st, 200, 'an existing MP3 must survive WAV pruning')
+        self.assertGreater(len(body), 100)
 
 
 if __name__ == '__main__':

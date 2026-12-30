@@ -90,12 +90,17 @@ def load_status(data_dir):
 
 
 def save_status(data_dir, st):
-    """Atomic write of the status file (tmp + os.replace)."""
+    """Atomic private write of the status file (unique tmp + os.replace)."""
     try:
         os.makedirs(data_dir, exist_ok=True)
-        tmp = status_path(data_dir) + '.tmp'
-        with open(tmp, 'w') as f:
+        tmp = status_path(data_dir) + f'.tmp-{os.getpid()}-{threading.get_ident()}'
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as f:
             json.dump(st, f, indent=1)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
         os.replace(tmp, status_path(data_dir))
     except OSError as e:
         print(f'provision: status write failed: {e}', flush=True)

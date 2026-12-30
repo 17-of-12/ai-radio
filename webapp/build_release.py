@@ -41,6 +41,17 @@ sys.path.insert(0, HERE)
 from add_artist import compute_pairings, read_jsonl, write_csv, write_jsonl
 
 FAMILY_HIP_HOP = {'hip hop', 'hip-hop', 'rap'}
+# private listening-history identifiers from the operator's playlists must
+# never reach a public release snapshot
+PRIVATE_KEYS = {'rows', 'row_id', 'n', 'added', 'scope'}
+
+
+def scrub(obj):
+    if isinstance(obj, dict):
+        return {k: scrub(v) for k, v in obj.items() if k not in PRIVATE_KEYS}
+    if isinstance(obj, list):
+        return [scrub(v) for v in obj]
+    return obj
 
 
 def is_release_artist(rec):
@@ -82,14 +93,14 @@ def main():
 
     src = os.path.join(a.catalog, 'fusion')
     artists = read_jsonl(os.path.join(src, 'artists.jsonl'))
-    selected = [r for r in artists if is_release_artist(r)]
+    selected = [scrub(r) for r in artists if is_release_artist(r)]
     if not selected:
         raise SystemExit('release subset is empty — the selection rule matched nothing')
     names = {r['artist'] for r in selected}
 
-    tracks = [t for t in read_jsonl(os.path.join(src, 'tracks.jsonl'))
+    tracks = [scrub(t) for t in read_jsonl(os.path.join(src, 'tracks.jsonl'))
               if t['artist'] in names]
-    meta = read_meta_records(os.path.join(src, 'artist_meta.jsonl'), names)
+    meta = [scrub(m) for m in read_meta_records(os.path.join(src, 'artist_meta.jsonl'), names)]
     pairs = compute_pairings(selected)
 
     out = os.path.join(a.out, 'fusion')

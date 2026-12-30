@@ -9,7 +9,8 @@ Usage (from the repo root, dev tree or release tree):
 
 Runs the unit, contract, cover-isolation, player and JS-validator suites; all must pass:
 
-  1. The python3 unittest contract suite (test_desk.py) against a
+  1. The python3 unittest contract suite (test_desk.py), unit checks (test_units.py),
+     cover-isolation and job-store recovery suites against a
      throwaway desk server. The server is hermetic: DATA_DIR, RADIO_DIR,
      ARCHIVE_DIR and RADIO_PASSWORD_FILE all live under a /tmp scratch dir,
      so the tree's real job store (webapp/data) and the library
@@ -126,6 +127,7 @@ def main():
             'IMAGE_API': f'http://127.0.0.1:{image_p}',
             'LLM_API': f'http://127.0.0.1:{llm_p}',
             'LLM_MODEL': 'stub-model',
+            'RADIO_TRUSTED_PROXIES': '127.0.0.1,::1',
         })
         desk = subprocess.Popen([sys.executable, 'webapp/server.py'], env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -165,6 +167,14 @@ def main():
         print(f'ai-radio tests: cover-isolation suite {"PASSED" if ok1b else "FAILED"} '
               f'(exit {r1b.returncode})', flush=True)
 
+        # -- suite 1c: job-store recovery / restart invariants
+        r1c = subprocess.run([sys.executable, os.path.join(TESTS, 'test_job_store_recovery.py')],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        sys.stdout.write(r1c.stdout)
+        ok1c = r1c.returncode == 0
+        print(f'ai-radio tests: job-store recovery suite {"PASSED" if ok1c else "FAILED"} '
+              f'(exit {r1c.returncode})', flush=True)
+
         # -- suite 2: node player harness (repo root, per AGENTS.md)
         r2 = subprocess.run([node, 'webapp/radio/test-player-info.js'], cwd=REPO,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -181,7 +191,7 @@ def main():
         print(f'ai-radio tests: radio-validate suite {"PASSED" if ok2b else "FAILED"} '
               f'(exit {r2b.returncode})', flush=True)
 
-        if not (ok1 and ok1a and ok1b and ok2 and ok2b):
+        if not (ok1 and ok1a and ok1b and ok1c and ok2 and ok2b):
             print('--- throwaway desk server output (diagnostics) ---', flush=True)
             try:
                 desk.terminate()

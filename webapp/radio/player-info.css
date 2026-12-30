@@ -120,7 +120,7 @@
 .move-ctl{display:none;flex:none;gap:2px;align-items:center;margin:0 2px 0 0}
 .move-btn{
   display:inline-flex;align-items:center;justify-content:center;
-  width:28px;height:34px;min-width:28px;min-height:34px;padding:0;margin:0;
+  width:40px;height:40px;min-width:40px;min-height:40px;padding:0;margin:0;
   border:1px solid var(--line,#243652);border-radius:9px;background:transparent;
   color:var(--muted,#b6c3de);font:inherit;font-size:15px;line-height:1;cursor:pointer;
 }
