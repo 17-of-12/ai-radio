@@ -80,6 +80,11 @@ class AddError(ValueError):
 _LOCK = threading.Lock()
 
 
+def sleep_between_mb_calls():
+    """MusicBrainz allows 1 request/second per IP; keep a small margin."""
+    time.sleep(1.1)
+
+
 def slug(name):
     return re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-')[:80] or 'artist'
 
@@ -96,10 +101,19 @@ def _json_get(url, headers=None, timeout=25):
 
 # --------------------------------------------------------------- MusicBrainz
 
-def _mb_json(url, tries=5):
+# MusicBrainz 503s ("web server is currently busy") arrive in bursts — often
+# several in a row from this host. Batch backfill can afford long backoff
+# (5/10/15/20 s); the interactive add-band wizard cannot wait 50 s for one
+# lookup, so it uses a short 1.1 s spacing (MusicBrainz's 1 req/s rule) and
+# degrades honestly after ~5 s.
+FAST_MB_DELAYS = (1.1, 1.1, 1.1, 1.1)
+
+
+def _mb_json(url, tries=5, delays=None):
     """MusicBrainz JSON GET with retry/backoff on 429/503 (rate limiting).
-    MusicBrainz 503s arrive in bursts; 5 attempts (5/10/15/20 s backoff) gets
-    through them without parking the whole batch in error state."""
+    Batch callers retry 5 times with 5/10/15/20 s backoff; interactive callers
+    pass delays=FAST_MB_DELAYS so a flapping MusicBrainz costs seconds, not
+    minutes."""
     last = None
     for attempt in range(tries):
         try:
@@ -107,28 +121,31 @@ def _mb_json(url, tries=5):
         except urllib.error.HTTPError as e:
             last = e
             if e.code in (429, 503):
-                time.sleep(5 * (attempt + 1))
+                if attempt >= tries - 1:
+                    break
+                d = delays[attempt] if delays and attempt < len(delays) else (2.0 if delays else 5 * (attempt + 1))
+                time.sleep(d)
                 continue
             raise
         except Exception as e:
             last = e
-            time.sleep(2 * (attempt + 1))
+            if attempt >= tries - 1:
+                break
+            d = delays[attempt] if delays and attempt < len(delays) else (2.0 if delays else 2 * (attempt + 1))
+            time.sleep(d)
     raise last
 
 
-def _mb_search_cands(name):
+def _mb_search_cands(name, fast=False):
     """MusicBrainz artist search; returns the candidate list (may raise —
     _mb_json retries 429/503 then re-raises on persistent failure)."""
     q = urllib.parse.urlencode({'query': f'artist:"{name}"', 'fmt': 'json', 'limit': 5})
-    d = _mb_json('https://musicbrainz.org/ws/2/artist/?' + q)
+    d = _mb_json('https://musicbrainz.org/ws/2/artist/?' + q,
+                 delays=FAST_MB_DELAYS if fast else None)
     return d.get('artists') or []
 
 
-def mb_search_artist(name):
-    try:
-        cands = _mb_search_cands(name)
-    except Exception:
-        return None
+def _pick_mb_candidate(name, cands):
     if not cands:
         return None
     low = name.lower()
@@ -140,12 +157,28 @@ def mb_search_artist(name):
     return best
 
 
-def mb_url_rels(mbid):
+def mb_search_artist_ex(name, fast=False):
+    """Return (candidate, error). error is set when MusicBrainz itself was
+    unreachable/busy, so callers can tell 'not found' from 'lookup failed'."""
+    try:
+        cands = _mb_search_cands(name, fast=fast)
+    except Exception as e:
+        return None, e
+    return _pick_mb_candidate(name, cands), None
+
+
+def mb_search_artist(name, fast=False):
+    cand, _ = mb_search_artist_ex(name, fast=fast)
+    return cand
+
+
+def mb_url_rels(mbid, fast=False):
     """Map an artist's url-rels onto the link fields we keep.
     Returns {'homepage','wikidata','bandcamp','youtube','soundcloud'} ('' when
     absent). Raises on persistent MusicBrainz failure (caller sets status)."""
     out = {k: '' for k in ('homepage', 'wikidata', 'bandcamp', 'youtube', 'soundcloud')}
-    d = _mb_json(f'https://musicbrainz.org/ws/2/artist/{mbid}?inc=url-rels&fmt=json')
+    d = _mb_json(f'https://musicbrainz.org/ws/2/artist/{mbid}?inc=url-rels&fmt=json',
+                 delays=FAST_MB_DELAYS if fast else None)
     for rel in d.get('relations', []):
         u = rel.get('url')
         url = u.get('resource') if isinstance(u, dict) else (u or '')  # new/old ws2 shape
@@ -210,7 +243,7 @@ def wikipedia_search(name):
     return ''
 
 
-def fetch_links(name, mbid=None):
+def fetch_links(name, mbid=None, allow_search=True, fast=False):
     """Resolve the link fields for one artist name.
 
     MusicBrainz search (or the given mbid, which skips the search) -> url-rels
@@ -225,13 +258,15 @@ def fetch_links(name, mbid=None):
         return res
     if mbid:
         cands = [{'id': mbid, 'name': name, 'score': 100}]
-    else:
+    elif allow_search:
         try:
-            cands = _mb_search_cands(name)
+            cands = _mb_search_cands(name, fast=fast)
         except Exception:
             res['mb_status'] = 'error'
             return res
         time.sleep(1.1)
+    else:
+        cands = []
     low = name.lower()
     exact = [a for a in cands if (a.get('name') or '').lower() == low]
     best = exact[0] if exact else (cands[0] if cands and int(cands[0].get('score', 0)) >= 85 else None)
@@ -250,7 +285,7 @@ def fetch_links(name, mbid=None):
         res['links'] = links
         return res
     try:
-        for k, v in mb_url_rels(res['mbid']).items():
+        for k, v in mb_url_rels(res['mbid'], fast=fast).items():
             if v:
                 links[k] = v
     except Exception:
@@ -269,9 +304,10 @@ def fetch_links(name, mbid=None):
     return res
 
 
-def mb_genres(mbid):
+def mb_genres(mbid, fast=False):
     try:
-        d = _mb_json(f'https://musicbrainz.org/ws/2/artist/{mbid}?inc=genres+tags&fmt=json')
+        d = _mb_json(f'https://musicbrainz.org/ws/2/artist/{mbid}?inc=genres+tags&fmt=json',
+                     delays=FAST_MB_DELAYS if fast else None)
     except Exception:
         return [], []
     genres = [g['name'] for g in sorted(d.get('genres', []), key=lambda g: -g.get('count', 0))][:8]
@@ -279,10 +315,11 @@ def mb_genres(mbid):
     return genres, tags
 
 
-def fetch_cover_mb(mbid, dest):
+def fetch_cover_mb(mbid, dest, fast=False):
     q = urllib.parse.urlencode({'artist': mbid, 'type': 'album', 'limit': 5, 'fmt': 'json'})
     try:
-        d = _mb_json('https://musicbrainz.org/ws/2/release-group/?' + q)
+        d = _mb_json('https://musicbrainz.org/ws/2/release-group/?' + q,
+                     delays=FAST_MB_DELAYS if fast else None)
     except Exception:
         return False
     time.sleep(1.1)
@@ -557,16 +594,21 @@ def add_artist(catalog_dir, name, hint='', llm_api=None, llm_model=None, log=Non
             raise AddError(f'{name} is already in the roster')
         tracks_all = read_jsonl(os.path.join(fusion, 'tracks.jsonl'))
 
-        # 1. MusicBrainz: mbid + genres/tags
+        # 1. MusicBrainz: mbid + genres/tags (interactive: short retries only)
         emit('search', 'running', 'MusicBrainz')
         mbid, genres, tags = None, [], []
+        mb_unavailable = False
         try:
             log('musicbrainz: searching')
-            mb = mb_search_artist(name)
-            if mb:
+            mb, mb_err = mb_search_artist_ex(name, fast=True)
+            if mb_err is not None:
+                mb_unavailable = True
+                log(f'musicbrainz unavailable: {mb_err}')
+                emit('search', 'skipped', 'MusicBrainz unavailable — continuing without it')
+            elif mb:
                 mbid = mb['id']
-                time.sleep(1.1)
-                genres, tags = mb_genres(mbid)
+                sleep_between_mb_calls()
+                genres, tags = mb_genres(mbid, fast=True)
                 emit('search', 'done', f'MusicBrainz match {mbid} ({len(genres)} genres, {len(tags)} tags)')
             else:
                 emit('search', 'skipped', 'not found on MusicBrainz')
@@ -583,7 +625,8 @@ def add_artist(catalog_dir, name, hint='', llm_api=None, llm_model=None, log=Non
         elif mbid:
             emit('art', 'running', 'Cover Art Archive')
             log('art: musicbrainz cover art archive')
-            if fetch_cover_mb(mbid, dest):
+            sleep_between_mb_calls()
+            if fetch_cover_mb(mbid, dest, fast=True):
                 art_source = 'musicbrainz'
                 emit('art', 'done', 'Cover Art Archive')
         itracks = []
@@ -672,12 +715,12 @@ def add_artist(catalog_dir, name, hint='', llm_api=None, llm_model=None, log=Non
         emit('links', 'running')
         try:
             log('links: musicbrainz url-rels + wikidata')
-            meta_res = fetch_links(name, mbid)
+            meta_res = fetch_links(name, mbid, allow_search=False, fast=True)
             members = []
             if ',' in name:
                 for comp in [c.strip() for c in name.split(',') if c.strip()]:
                     time.sleep(1.1)
-                    m = fetch_links(comp)
+                    m = fetch_links(comp, fast=True)
                     members.append({
                         'artist': comp,
                         'mbid': m.get('mbid') or '',
