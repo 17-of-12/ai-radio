@@ -23,7 +23,7 @@
  *   M. manage-mode drag fixes: dragStart/dragEnd desk feedback, drop side
  *      recomputed from the drop event, edge auto-scroll, #rows scroll persist
  *   N. queue summary (track count + total runtime)
- *      after a desk reload (position/volume/state from sessionStorage)
+ *      after a desk reload (position/volume/state from localStorage in production)
  *   O. span guard: freshEnv and its _wireAudioEl helper each span <= 80
  *      lines (code-audit long_function threshold)
  *

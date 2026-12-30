@@ -98,7 +98,10 @@ def slug(name):
 def _get(url, headers=None, timeout=25):
     req = urllib.request.Request(url, headers=headers or UA)
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+        data = r.read(10 * 1024 * 1024 + 1)
+        if len(data) > 10 * 1024 * 1024:
+            raise ValueError(f'response too large from {url[:80]}')
+        return data
 
 
 def _json_get(url, headers=None, timeout=25):
@@ -380,8 +383,9 @@ def fetch_cover_itunes(name, tracks, dest):
             if not art:
                 continue
             big = re.sub(r'\d+x\d+bb', '600x600bb', art)
-            # URL comes from a third-party API response: only fetch Apple's
-            # artwork CDN over HTTPS, never an arbitrary or redirected host
+            # URL comes from a third-party API response: only start a fetch
+            # for Apple's artwork CDN over HTTPS (initial host allowlist; the
+            # response body is also size-capped in _get)
             pu = urllib.parse.urlparse(big)
             host = (pu.hostname or '').lower()
             if pu.scheme != 'https' or not (host == 'mzstatic.com' or host.endswith('.mzstatic.com')):
