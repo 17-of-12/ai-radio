@@ -53,6 +53,11 @@ import llm_compat
 import provision
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+try:
+    with open(os.path.join(os.path.dirname(HERE), 'VERSION')) as _vf:
+        APP_VERSION = _vf.read().strip() or '0.1.0'
+except OSError:
+    APP_VERSION = '0.1.0'
 REPO = os.environ.get('CATALOG_DIR', os.path.dirname(HERE))
 DATA = os.environ.get('DATA_DIR', os.path.join(HERE, 'data'))
 RADIO_DIR = os.environ.get('RADIO_DIR', os.path.join(HERE, 'radio'))
@@ -1851,7 +1856,7 @@ class BadRequest(Exception):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = 'ai-radio/1.0'
+    server_version = f'ai-radio/{APP_VERSION}'
     timeout = 30                    # per-socket read/write timeout (slowloris guard)
     CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
            "img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; "

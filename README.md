@@ -4,6 +4,8 @@ We asked a local music model to leave room between rap lines for a banjo and an 
 to answer. To hear how that went, play **I Am The Engine** (track 4) on
 [17 of 12 Radio](https://17of12.tech/radio/).
 
+**Release 0.1.0** is the first tagged public snapshot — see [CHANGELOG.md](CHANGELOG.md) and [SECURITY.md](SECURITY.md).
+
 **ai-radio** is the web app we built to make songs like that on our own hardware. Pick two artists
 and choose who leads. The app uses their catalog entries to draft a description of how they might
 sound together. You can edit every word before sending it to the music model along with your

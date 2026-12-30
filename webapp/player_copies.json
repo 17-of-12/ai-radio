@@ -1,7 +1,7 @@
 {
   "copies": {
     "17of12.tech/radio": {
-      "dir": "/home/user/projects/17of12.com/radio",
+      "dir": "../17of12.com/radio",
       "expected": {
         "player-info.css": "1cccee881fc9a9dbd1003b105ab353ffe68e90ae8f84c113aad0f23c3c2bc711",
         "player-info.js": "30238fccb837fcf3ecafdc651e4e30b84529fcdc97750e0713d739a56495b489"
