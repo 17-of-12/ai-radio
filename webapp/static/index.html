@@ -47,6 +47,7 @@ Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
       <div class="setup-head">
         <span id="setup-text" class="setup-text"></span>
         <span class="setup-actions">
+          <button id="setup-dismiss" type="button" class="small">dismiss</button>
           <button id="setup-start" class="small primary">start</button>
           <button id="setup-stop" class="small danger hidden">stop</button>
         </span>
@@ -72,18 +73,23 @@ Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
         <div class="seg" id="src-seg">
           <button class="active" data-src="starters">Starters</button>
           <button data-src="artist">Artist</button>
-          <button data-src="compatible">Compatible</button>
-          <button data-src="contrast">Contrast</button>
-          <button data-src="free">Free pick</button>
+          <button data-src="pairings">Pairings</button>
+          <button data-src="free">Free</button>
         </div>
-        <div class="src-hint muted">Click a pair to load it, then use the A/B cards to pick the lead.</div>
+        <div class="src-hint muted">Pick a pair — the lead follows the card you tap.</div>
         <div id="src-starters" class="src-list"></div>
         <div id="src-artist" class="hidden">
           <label>Focus artist <input type="text" id="focus-artist" list="artist-datalist" placeholder="pick an artist..."></label>
           <div id="focus-card" class="focus-card"></div>
           <div id="partner-list" class="src-list"></div>
         </div>
-        <div id="src-pairings" class="src-list hidden"></div>
+        <div id="src-pairings-wrap" class="hidden">
+          <div class="fx-mode-filter" role="group" aria-label="pairing mode">
+            <button type="button" class="fx-chip active" data-mode="compatible">Compatible</button>
+            <button type="button" class="fx-chip" data-mode="contrast">Contrast</button>
+          </div>
+          <div id="src-pairings" class="src-list"></div>
+        </div>
         <div id="src-free" class="hidden">
           <label>A <input type="text" id="free-a" list="artist-datalist" placeholder="artist..."></label>
           <label>B <input type="text" id="free-b" list="artist-datalist" placeholder="artist..."></label>
@@ -93,67 +99,86 @@ Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
       </div>
 
       <div class="fusion-main">
-        <div class="ab-row">
-          <div class="ab-slot" id="slot-a"><span class="slot-label">A</span><div class="slot-empty">pick an artist</div></div>
-          <div class="lead-pick">
-            <button id="lead-a" class="lead-btn active" title="A's style leads">A leads</button>
-            <button id="lead-b" class="lead-btn" title="B's style leads">B leads</button>
+        <div class="fx-scroll">
+        <section class="fx-act">
+          <p class="fx-eyebrow">1 · Pair</p>
+          <div class="ab-row">
+            <div class="ab-slot" id="slot-a" role="button" tabindex="0"><span class="slot-label">A</span><div class="slot-empty">pick an artist</div></div>
+            <button type="button" id="swap-lead" class="fx-swap" aria-label="Swap A and B" title="Swap A and B" disabled>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4 3 8l4 4"/><path d="M3 8h14"/><path d="m17 20 4-4-4-4"/><path d="M21 16H7"/></svg>
+            </button>
+            <div class="ab-slot" id="slot-b" role="button" tabindex="0"><span class="slot-label">B</span><div class="slot-empty">pick an artist</div></div>
           </div>
-          <div class="ab-slot" id="slot-b"><span class="slot-label">B</span><div class="slot-empty">pick an artist</div></div>
-        </div>
-        <div id="pair-note" class="pair-note"></div>
+          <div id="pair-note" class="pair-note"></div>
+        </section>
 
-        <div class="caption-box">
-          <div class="caption-head">
-            <label for="caption">Caption <span class="muted">(the render prompt — edit freely)</span></label>
-            <button id="suggest-btn" class="small" title="draft from the two artists' trait fields">suggest</button>
-            <span id="caption-count" class="muted"></span>
-          </div>
-          <textarea id="caption" rows="6" placeholder="pick a pair, then suggest or write a caption..."></textarea>
-          <details id="lyrics-details" open>
-            <summary>lyrics — empty = instrumental</summary>
+        <section class="fx-act">
+          <p class="fx-eyebrow">2 · Direction</p>
+          <div class="fx-card">
             <div class="caption-head">
-              <button id="lyrics-btn" class="small" title="write original lyrics with qwen4 (local) from the two artists' traits">write lyrics</button>
-              <span id="lyrics-hint" class="muted small"></span>
-              <span id="lyrics-count" class="muted"></span>
+              <label for="caption">Caption</label>
+              <span id="caption-count" class="fx-count muted small"></span>
+              <button type="button" id="suggest-btn" class="fx-ghost" title="draft from the two artists' trait fields">Suggest</button>
             </div>
-            <textarea id="lyrics" rows="10" placeholder="press 'write lyrics' or type your own — empty means instrumental"></textarea>
-            <div class="muted small">Section tags assign the singers: [Chorus - Female Lead with Male Baritone]. Write every chorus out in full — the model sings only what is written.</div>
-          </details>
+            <textarea id="caption" rows="6" placeholder="describe the song — the render prompt"></textarea>
+            <p class="fx-help">The render prompt. Aim for 200–450 characters — style, instruments, voice, mood.</p>
+          </div>
+          <div class="fx-card">
+            <div class="caption-head">
+              <label for="lyrics">Lyrics</label>
+              <span id="vocals-note" class="fx-vocals"></span>
+              <span id="lyrics-count" class="fx-count muted small"></span>
+              <button type="button" id="lyrics-btn" class="fx-ghost" title="write original lyrics with qwen4 (local) from the two artists' traits">Write lyrics</button>
+            </div>
+            <p class="fx-help">Section tags assign the singers: <code>[Chorus - Female Lead with Male Baritone]</code>. Write every chorus out in full — the model sings only what is written. Empty = instrumental.</p>
+            <textarea id="lyrics" rows="10" placeholder="press Write lyrics or type your own — empty means instrumental"></textarea>
+            <span id="lyrics-hint" class="muted small"></span>
+          </div>
+        </section>
         </div>
 
-        <div class="render-controls">
-          <div class="ctrl">
-            <label>duration <span id="dur-val">200</span>s</label>
-            <input type="range" id="dur-input" min="15" max="600" step="5" value="200">
-            <div class="presets">
-              <button class="small preset" data-d="15">15s</button>
-              <button class="small preset" data-d="60">1:00</button>
-              <button class="small preset" data-d="120">2:00</button>
-              <button class="small preset" data-d="200">3:20</button>
-              <button class="small preset" data-d="330">5:30</button>
+        <section class="fx-act fx-act-render">
+          <p class="fx-eyebrow">3 · Render</p>
+          <div id="fx-result" class="fx-result hidden" aria-live="polite"></div>
+          <div class="fx-renderbar" id="fx-renderbar">
+            <details class="fx-adv">
+              <summary>Advanced</summary>
+              <div class="fx-adv-grid">
+                <div class="ctrl">
+                  <label>duration <span id="dur-val">200</span>s</label>
+                  <input type="range" id="dur-input" min="15" max="600" step="5" value="200">
+                </div>
+                <div class="ctrl">
+                  <label>seed</label>
+                  <div class="seed-row">
+                    <input type="number" id="seed" value="42">
+                    <button id="seed-dice" type="button" class="small">Random</button>
+                  </div>
+                </div>
+                <div class="ctrl">
+                  <label>steps <span class="muted">(15 = default)</span></label>
+                  <input type="number" id="steps" value="15" min="1" max="60" step="1"
+                         title="flow-matching solver steps (num_inference_steps) — the model's evaluated default is 15; extra steps barely change wall time">
+                </div>
+                <div class="ctrl">
+                  <label>label <span class="muted">(optional)</span></label>
+                  <input type="text" id="render-label" placeholder="e.g. hollow x unwoman, cello divide">
+                </div>
+              </div>
+            </details>
+            <div id="render-hint" class="fx-hint muted small"></div>
+            <div class="fx-render-row">
+              <div class="fx-presets">
+                <button class="fx-preset preset" data-d="15">15s</button>
+                <button class="fx-preset preset" data-d="60">1:00</button>
+                <button class="fx-preset preset" data-d="120">2:00</button>
+                <button class="fx-preset preset" data-d="200">3:20</button>
+                <button class="fx-preset preset" data-d="330">5:30</button>
+              </div>
+              <button id="render-btn" class="primary fx-render-btn" disabled>Render</button>
             </div>
           </div>
-          <div class="ctrl">
-            <label>seed</label>
-            <div class="seed-row">
-              <input type="number" id="seed" value="42">
-              <button id="seed-dice" class="small" title="random seed">&#x1F3B2;</button>
-            </div>
-          </div>
-          <div class="ctrl">
-            <label>steps <span class="muted">(15 = default)</span></label>
-            <input type="number" id="steps" value="15" min="1" max="60" step="1"
-                   title="flow-matching solver steps (num_inference_steps) — the model's evaluated default is 15; extra steps barely change wall time">
-          </div>
-          <div class="ctrl grow">
-            <label>label <span class="muted">(optional)</span></label>
-            <input type="text" id="render-label" placeholder="e.g. hollow x unwoman, cello divide">
-          </div>
-          <button id="render-btn" class="primary" disabled>Render</button>
-          <span id="vocals-note" class="warn-text small"></span>
-        </div>
-        <div class="hint" id="render-hint"></div>
+        </section>
       </div>
     </div>
   </section>
@@ -200,21 +225,41 @@ Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
   <!-- LIBRARY -->
   <section id="tab-library" class="tabpage hidden">
-    <div class="library-player">
-      <div class="lp-head">
-        <h2 class="lp-title">In the player <span id="lp-count" class="badge hidden">0</span></h2>
-        <span id="lp-exporting" class="muted small hidden">exporting to the player…</span>
-        <button type="button" class="lp-open small" id="lp-open-player">open player</button>
+    <div class="library-player fx-card lib-card">
+      <div class="lib-head">
+        <div class="lib-head-main">
+          <p class="fx-eyebrow">On air</p>
+          <h2 class="lp-title">In the player <span id="lp-count" class="badge hidden">0</span></h2>
+          <p class="lib-sub muted small">Order here is the order the station plays them.</p>
+        </div>
+        <div class="lib-head-actions">
+          <span id="lp-exporting" class="lib-chip hidden">exporting…</span>
+          <button type="button" class="lp-open small" id="lp-open-player">Open player</button>
+        </div>
       </div>
       <div id="lp-rows" class="lp-rows"></div>
-      <p id="lp-empty" class="muted">Nothing published yet — add finished tracks from below.</p>
+      <p id="lp-empty" class="lib-empty muted">Nothing published yet — add finished tracks from below.</p>
     </div>
-    <div class="library-list">
-      <div class="toolbar">
-        <input type="search" id="lib-search" placeholder="search finished tracks — title, artist, label...">
-        <span id="lib-count" class="muted"></span>
+    <div class="library-list fx-card lib-card">
+      <div class="lib-head">
+        <div class="lib-head-main">
+          <p class="fx-eyebrow">Archive</p>
+          <h2 class="lp-title">Finished tracks</h2>
+        </div>
+        <span id="lib-count" class="muted small"></span>
+      </div>
+      <div class="toolbar lib-toolbar">
+        <div class="lib-search-wrap">
+          <input type="search" id="lib-search" placeholder="search finished tracks — title, artist, label...">
+        </div>
+        <div class="seg lib-filter" id="lib-filter" role="group" aria-label="filter tracks">
+          <button type="button" class="active" data-filter="all">All</button>
+          <button type="button" data-filter="inplayer">In player</button>
+          <button type="button" data-filter="notplayer">Not in player</button>
+        </div>
       </div>
       <div id="lib-rows" class="lib-rows"></div>
+      <div id="lib-empty" class="lib-empty hidden"></div>
     </div>
   </section>
 

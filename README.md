@@ -9,7 +9,7 @@ and choose who leads. The app uses their catalog entries to draft a description 
 sound together. You can edit every word before sending it to the music model along with your
 lyrics. The app doesn't sample the artists' recordings.
 
-[![The Radio player with the visualizer, playlist and track details open](docs/radio.png)](https://17of12.tech/radio/)
+[![The Radio tab: the visualizer, playlist with durations and queue summary, and transport controls](docs/radio.png)](https://17of12.tech/radio/)
 
 Our station runs a slightly modified version of the player.
 [See the editor and player that ship with ai-radio.](https://17-of-12.github.io/ai-radio/)
@@ -27,16 +27,17 @@ python3 webapp/server.py
 
 Open <http://127.0.0.1:8310>. You can skip the **Roster** setup for now.
 
-1. Go to **Fusion** and choose **Free pick**.
+1. Go to **Fusion** and choose **Free**.
 2. Put **The Stupendium** in A and **The Cog is Dead** in B. Click **Load pair**.
-3. Read the **Caption**. That's the prompt for the music model. With **A leads**, it puts
-   the rapper up front over a snare, synth and bass.
-4. Click **B leads**. Now the banjo and accordion carry the melody. Pick the version you like
-   and edit the caption in plain English.
+3. Read the **Caption**. That's the prompt for the music model. With the **A** card as lead
+   (`LEADS`), it puts the rapper up front over a snare, synth and bass.
+4. Click the **B** card (or the swap button between the cards). Now the banjo and accordion
+   carry the melody. Pick the version you like and edit the caption in plain English.
 
-The [catalog](fusion/artists.jsonl) has 22 entries, mostly nerdcore and steampunk. **Compatible**
-suggests artists with similar sounds. **Contrast** pairs The Stupendium with Steam Powered
-Giraffe. You can hear that pairing on track 3, **Ghosts Inside the Machine**.
+The [catalog](fusion/artists.jsonl) has 22 entries, mostly nerdcore and steampunk. Under
+**Pairings**, **Compatible** suggests artists with similar sounds and **Contrast** pairs The
+Stupendium with Steam Powered Giraffe. You can hear that pairing on track 3, **Ghosts Inside
+the Machine**.
 
 Your playlist starts empty. To try the player right away, open it in
 [local mode](http://127.0.0.1:8310/radio/?local) and choose a few MP3s from your device.
@@ -44,7 +45,7 @@ Your playlist starts empty. To try the player right away, open it in
 <details>
 <summary>See the Fusion screen with a larger catalog</summary>
 
-![The Fusion tab with Johnny Hollow and Unwoman selected, an editable caption, lyrics and render controls](docs/fusion.png)
+![The Fusion tab: two artist cards with Johnny Hollow leading Unwoman, the caption and lyrics editors, and the render bar with duration presets and Advanced options](docs/fusion.png)
 
 </details>
 
@@ -67,8 +68,9 @@ MUSIC_API=http://music-box:8000 python3 webapp/server.py
 ```
 
 Back in **Fusion**, load your pair and give the rapper a few lines of your own. Leave the lyrics
-blank for an instrumental. Select **15s**, click **Render**, and follow the job in **Queue**.
-A full 3:20 track takes 5–9 minutes on our setup.
+blank for an instrumental. Select **15s** and click **Render** — progress and the finished
+player appear in place on the Fusion tab, and the job also shows up in **Queue**. A full 3:20
+track takes 5–9 minutes on our setup.
 
 ACE Music sings what's on the page. If you want the chorus three times, write it out three times.
 

@@ -416,6 +416,15 @@ def fusion_draft(a_name, b_name, lead='a'):
             va = set(a.get(field) or []) if isinstance(a.get(field), list) else {a.get(field)} if a.get(field) else set()
             vb = set(b.get(field) or []) if isinstance(b.get(field), list) else {b.get(field)} if b.get(field) else set()
             shared += sorted(va & vb)
+    # the same word can appear under several trait fields (e.g. 'rap' in family
+    # and voice) — show it once, keeping order, case-insensitively.
+    seen_shared, deduped = set(), []
+    for s in shared:
+        k = str(s).strip().lower()
+        if k and k not in seen_shared:
+            seen_shared.add(k)
+            deduped.append(str(s).strip())
+    shared = deduped
     groove = join('groove', other, 2) or 'steady'
     voice = ' '.join((lead_rec.get('voice') or [])[:2]) or 'clean'
     voice = ' '.join(v for v in voice.split() if v != 'instrumental') or 'instrumental'
@@ -503,7 +512,8 @@ LINES
 
 CONTENT
 - Original lyrics only. Never reuse an existing song title or lyric line; never write an artist name.
-- Match the genre, instruments and mood from the artist data.
+- The `caption` (when present) is the primary creative brief: follow its genre, mood, theme and imagery. When the caption and the artist metadata disagree, follow the caption. Do not write horror, violence or bleak themes unless the caption calls for them.
+- Match the genre, instruments and mood from the artist data (voice, instruments, family, groove) for sound and casting.
 - Assign the voices in the section tags: the lead voice carries verses and chorus; the second voice answers in its own verse or joins the chorus.
 - Total length must fit the duration: about {lo}-{hi} sung lines for {dur:.0f} seconds. Include an intro or outro instrument tag so the vocal has room."""
 
@@ -522,12 +532,21 @@ def lyrics_llm(a_name, b_name, lead, duration_sec, caption=''):
     lo, hi = max(4, round(dur / 7)), max(8, round(dur / 5.2))
 
     def brief(rec):
-        return {k: rec.get(k) for k in ('style', 'voice', 'instruments', 'family', 'color', 'mix', 'groove')}
+        # When the caption is present it is the creative brief for mood/style;
+        # the artist record's style/color/mix can be stale or clash with the
+        # user's edited caption, so keep only the sound/casting fields.
+        fields = ('voice', 'instruments', 'family', 'groove') if caption else (
+            'style', 'voice', 'instruments', 'family', 'color', 'mix', 'groove')
+        return {k: rec.get(k) for k in fields}
 
-    shared = []
+    shared, seen_shared = [], set()
     for p in CATALOG['pairings']:
         if {p['anchor'], p['partner']} == {a_name, b_name}:
-            shared = [s.split(':', 1)[1] for s in p.get('shared', [])]
+            for x in p.get('shared', []):
+                val = x.split(':', 1)[1]
+                if val.strip().lower() not in seen_shared:
+                    seen_shared.add(val.strip().lower())
+                    shared.append(val)
             break
     info = {
         'duration_seconds': dur,
@@ -539,7 +558,7 @@ def lyrics_llm(a_name, b_name, lead, duration_sec, caption=''):
         },
     }
     if caption:
-        info['artist_data_note'] = 'voice traits above name who sings; caption below is the arranged musical brief'
+        info['artist_data_note'] = 'use caption as the primary brief for genre, mood, theme and imagery; artist fields above only cast voices and sounds'
         info['caption'] = caption[:1200]
     body = {
         'model': LLM_MODEL,

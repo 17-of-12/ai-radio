@@ -70,7 +70,11 @@ CAPTION_SYSTEM = (
     'with a whisper edge, violin and cello drones, mournful accordion, brushed toms and clockwork '
     'percussion; creeping cinematic menace that swells into an operatic chorus, candlelit room '
     'reverb." Use the MusicBrainz genres and tags and the user style hint as evidence. If the '
-    'evidence is thin, lean on genre conventions. Tempo as feel, not numbers. Output only the caption.')
+    'evidence is thin, lean on genre conventions. Weight the evidence: genres are ordered from most '
+    'to least prominent — build the opening style label from the first two or three genres (or the '
+    'style hint). Never headline a minor or niche tag (e.g. horrorcore, vaporwave) unless it is among '
+    'the first three genres or explicitly named in the style hint. Tempo as feel, not numbers. '
+    'Output only the caption.')
 
 
 class AddError(ValueError):

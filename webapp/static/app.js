@@ -17,8 +17,11 @@ const state = {
   // curation: the finished-music library (GET /api/library), the add-picker
   // modal, and the deferred playlist re-apply guard (radioApplying)
   library: [], librarySig: '', pickerOpen: false, radioApplying: false,
+  libFilter: 'all',  // Library tab segmented filter: all | inplayer | notplayer
   captionEdited: false,
   lyricsEdited: false,
+  // fusion redesign: pairing-mode filter + the in-place render result card
+  pairingMode: 'compatible', fxJobId: null, fxBody: null, fxDismissed: false,
   audioRestored: false,
   // first-run setup (provisioning)
   setup: null, setupTimer: null, setupFlash: false, setupFlashTimer: null,
@@ -237,6 +240,23 @@ async function pollSetup() {
   }
 }
 
+function setupSig(s) {
+  const c = (s && s.coverage) || {};
+  return `${c.total || 0}|${c.art || 0}|${c.links || 0}|${c.about || 0}`;
+}
+
+function setupDismissed(s) {
+  try { return localStorage.getItem('radio_setup_dismissed') === setupSig(s); } catch { return false; }
+}
+
+function setupCoveragePct(s) {
+  const c = (s && s.coverage) || {};
+  const total = c.total || 0;
+  if (!total) return 0;
+  const art = Math.min(c.art || 0, total);
+  return Math.min(100, Math.round(((art + (c.links || 0) + (c.about || 0)) / (total * 3)) * 100));
+}
+
 function renderSetup() {
   const card = $('#setup-card');
   const s = state.setup;
@@ -246,17 +266,18 @@ function renderSetup() {
   const complete = setupComplete(s);
   const done = s.done || 0;
   const pct = total ? Math.min(100, Math.round((done / total) * 100)) : 0;
-  const show = s.running || !complete || state.setupFlash;
+  const dismissed = !s.running && !state.setupFlash && setupDismissed(s);
+  const show = s.running || state.setupFlash || (!complete && !dismissed);
   card.classList.toggle('hidden', !show);
   const bar = $('#setup-bar');
   if (bar) {
-    bar.classList.toggle('hidden', !(s.running || !complete));
-    $('#setup-bar-fill').style.width = pct + '%';
+    bar.classList.toggle('hidden', !(s.running || (!complete && !dismissed)));
+    $('#setup-bar-fill').style.width = (s.running ? pct : setupCoveragePct(s)) + '%';
   }
   if (!show) return;
-  $('#setup-fill').style.width = pct + '%';
+  $('#setup-fill').style.width = (s.running ? pct : setupCoveragePct(s)) + '%';
   const text = $('#setup-text');
-  const startBtn = $('#setup-start'), stopBtn = $('#setup-stop');
+  const startBtn = $('#setup-start'), stopBtn = $('#setup-stop'), dismissBtn = $('#setup-dismiss');
   const counts = `art ${c.art || 0} · links ${c.links || 0} · about ${c.about || 0}`;
   if (state.setupFlash && complete && !s.running) {
     const art = c.art || 0;
@@ -265,6 +286,7 @@ function renderSetup() {
       : `${art}/${total} covers, ${total - art} unavailable — ${total}/${total} artists provisioned`;
     startBtn.classList.add('hidden');
     stopBtn.classList.add('hidden');
+    if (dismissBtn) dismissBtn.classList.add('hidden');
     $('#setup-current').textContent = '';
     $('#setup-log').textContent = '';
     return;
@@ -274,16 +296,25 @@ function renderSetup() {
     text.textContent = `provisioning artists — ${done} / ${total} (${pct}%) · ${counts} · ${fmtSetupDur(s.elapsed_s || 0)} elapsed · ${eta}`;
     startBtn.classList.add('hidden');
     stopBtn.classList.remove('hidden');
+    if (dismissBtn) dismissBtn.classList.add('hidden');
     $('#setup-current').textContent = s.current && s.current.artist
       ? `current: ${s.current.artist} — ${s.current.step}` : '';
     const lg = s.log || [];
     $('#setup-log').textContent = lg.length ? lg[lg.length - 1] : '';
   } else {
-    text.textContent = `provisioning paused — ${done} / ${total} (${pct}%) · ${counts}`;
+    const artMissing = Math.max(0, total - Math.max(c.art || 0, s.art_attempted || 0));
+    const linkMissing = Math.max(0, total - (c.links || 0));
+    const aboutMissing = Math.max(0, total - (c.about || 0));
+    const gaps = [];
+    if (artMissing) gaps.push(`${artMissing} missing artwork`);
+    if (linkMissing) gaps.push(`${linkMissing} missing links`);
+    if (aboutMissing) gaps.push(`${aboutMissing} missing about`);
+    text.textContent = `setup incomplete — ${gaps.join(' · ') || 'metadata gaps'} (${counts})${done > 0 ? ` · ${done}/${total} done last run` : ''}`;
     startBtn.classList.remove('hidden');
-    startBtn.textContent = done > 0 ? 'resume' : 'start';
+    startBtn.textContent = artMissing === 0 ? 'backfill metadata' : (done > 0 ? 'resume' : 'start');
+    if (dismissBtn) dismissBtn.classList.remove('hidden');
     stopBtn.classList.add('hidden');
-    $('#setup-current').textContent = '';
+    $('#setup-current').textContent = 'only missing pieces are fetched — nothing is re-imported and existing artists/artwork are kept';
     $('#setup-log').textContent = '';
   }
 }
@@ -898,36 +929,71 @@ async function openArtist(name) {
 
 /* ---------------------------------------------------------------- fusion */
 
+// Monogram fallback: up to two letters (first+last initial for multi-word
+// names, first two letters otherwise) for artists without cover art.
+function initials(name) {
+  const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
+  if (!parts.length) return '·';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+}
+
+// Small square art thumbnail for sidebar rows: real cover when the catalog
+// has one, monogram tile otherwise.
+function artThumb(name, cls) {
+  const a = state.byName[name];
+  if (a && a.has_art && a.slug)
+    return `<img class="${cls}" src="/art/${encodeURIComponent(a.slug)}.jpg" alt="" loading="lazy">`;
+  return `<div class="${cls} fx-mono">${esc(initials(name))}</div>`;
+}
+
 function renderStarters() {
   const box = $('#src-starters');
   if (!state.starters.length) {
-    box.innerHTML = '<div class="muted">No arranged starters in this catalog — use the Artist segment or Free pick.</div>';
+    box.innerHTML = '<div class="muted">No arranged starters in this catalog — use the Artist segment or Free.</div>';
     return;
   }
   box.innerHTML = state.starters.map((s, i) => `
     <div class="starter" data-i="${i}" title="Click to load this pair — then pick the lead with the A/B cards">
-      <div class="starter-head"><span class="side">A</span> <b>${esc(s.a)}</b> × <span class="side">B</span> <b>${esc(s.b)}</b>
-        <span class="chip ${s.mode}">${s.mode}</span></div>
-      <div class="starter-note muted">${esc(s.note)}${s.try ? ` Try: ${esc(s.try)}.` : ''}</div>
+      <div class="starter-head">
+        ${artThumb(s.a, 'fx-thumb')}<span class="jp-x">×</span>${artThumb(s.b, 'fx-thumb')}
+        <span class="starter-names"><b>${esc(s.a)}</b> × <b>${esc(s.b)}</b></span>
+        <span class="chip ${s.mode}">${s.mode}</span>
+      </div>
+      <div class="starter-note">${esc(s.note)}${s.try ? ` Try: ${esc(s.try)}.` : ''}</div>
     </div>`).join('');
   $$('.starter', box).forEach(el => el.addEventListener('click', () => {
     const s = state.starters[el.dataset.i];
     state.captionEdited = false; // loading a pair always takes over the caption
     setPair(s.a, s.b, 'a', true);
   }));
+  updateStarterSelection();
+}
+
+// Highlight the starter card matching the currently loaded unordered pair.
+function updateStarterSelection() {
+  $$('#src-starters .starter').forEach(el => {
+    const s = state.starters[el.dataset.i];
+    const on = !!s && !!state.curA && !!state.curB &&
+      ((s.a === state.curA && s.b === state.curB) || (s.a === state.curB && s.b === state.curA));
+    el.classList.toggle('selected', on);
+  });
 }
 
 function setSrc(src) {
+  // legacy segment names from older bookmarks/links: they meant the pairings
+  // list with that mode filter preselected
+  if (src === 'compatible' || src === 'contrast') { state.pairingMode = src; src = 'pairings'; }
   state.src = src;
   $$('#src-seg button').forEach(x => x.classList.toggle('active', x.dataset.src === src));
   $('#src-starters').classList.toggle('hidden', src !== 'starters');
   $('#src-artist').classList.toggle('hidden', src !== 'artist');
+  $('#src-pairings-wrap').classList.toggle('hidden', src !== 'pairings');
   $('#src-free').classList.toggle('hidden', src !== 'free');
-  const pl = $('#src-pairings');
-  if (src === 'compatible' || src === 'contrast') {
-    pl.classList.remove('hidden');
-    loadPairings(src);
-  } else pl.classList.add('hidden');
+  if (src === 'pairings') {
+    $$('.fx-mode-filter .fx-chip').forEach(b => b.classList.toggle('active', b.dataset.mode === state.pairingMode));
+    loadPairings(state.pairingMode); // loadPairings handles its own errors
+  }
 }
 
 async function selectFocusArtist(name) {
@@ -965,7 +1031,15 @@ async function selectFocusArtist(name) {
 }
 
 async function loadPairings(mode) {
-  const raw = await api(`/api/pairings?mode=${mode}&limit=40`);
+  const box = $('#src-pairings');
+  box.innerHTML = '<div class="muted small">loading pairings…</div>';
+  let raw;
+  try {
+    raw = await api(`/api/pairings?mode=${mode}&limit=40`);
+  } catch (e) {
+    box.innerHTML = `<div class="muted">pairings unavailable — ${esc(e.message)}</div>`;
+    return;
+  }
   // the scored pairings list both orientations (X×Y and Y×X) — show each unordered pair once
   const seen = new Set(), items = [];
   for (const p of raw) {
@@ -974,13 +1048,19 @@ async function loadPairings(mode) {
     seen.add(key);
     items.push(p);
   }
-  $('#src-pairings').innerHTML = items.map((p, i) => `
-    <div class="pairing" data-i="${i}">
-      <b>${esc(p.anchor)}</b> × <b>${esc(p.partner)}</b>
-      <span class="muted">overlap ${p.overlap}</span>
-      <div class="muted small">${esc((p.shared || []).join(' · '))}</div>
-    </div>`).join('');
-  $$('.pairing', $('#src-pairings')).forEach(el => el.addEventListener('click', () => {
+  box.innerHTML = items.length ? items.map((p, i) => `
+    <div class="pairing" data-i="${i}" title="Click to fuse ${esc(p.anchor)} with ${esc(p.partner)}">
+      <div class="pairing-head">
+        ${artThumb(p.anchor, 'fx-thumb')}<span class="jp-x">×</span>${artThumb(p.partner, 'fx-thumb')}
+        <span class="pairing-names"><b>${esc(p.anchor)}</b> × <b>${esc(p.partner)}</b></span>
+        <span class="chip ${p.mode}">${p.mode}</span>
+      </div>
+      <div class="pairing-meta">
+        ${p.overlap != null ? `<span class="muted small">overlap ${p.overlap}</span>` : ''}
+        ${p.shared && p.shared.length ? `<span class="muted small pair-shared">${esc(p.shared.map(s => s.includes(':') ? s.split(':').pop() : s).join(' · '))}</span>` : ''}
+      </div>
+    </div>`).join('') : '<div class="muted">No scored pairings for this mode — try the other filter or Free.</div>';
+  $$('.pairing', box).forEach(el => el.addEventListener('click', () => {
     const p = items[el.dataset.i];
     state.captionEdited = false;
     setPair(p.anchor, p.partner, 'a', true);
@@ -1006,17 +1086,39 @@ function setLead(lead) {
   refreshPairUI(true);
 }
 
+// Swap the two slots without going through setPair: the pair is unchanged,
+// only its orientation, so captionEdited/lyricsEdited must survive.
+function swapPair() {
+  if (!state.curA || !state.curB) return;
+  [state.curA, state.curB] = [state.curB, state.curA];
+  state.lead = state.lead === 'a' ? 'b' : 'a';
+  renderSlot('a', state.curA);
+  renderSlot('b', state.curB);
+  refreshPairUI(true);
+}
+
 function refreshPairUI(followCaption) {
   renderSlot('a', state.curA);
   renderSlot('b', state.curB);
-  $('#lead-a').classList.toggle('active', state.lead === 'a');
-  $('#lead-b').classList.toggle('active', state.lead === 'b');
   $('#slot-a').classList.toggle('lead', state.lead === 'a');
   $('#slot-b').classList.toggle('lead', state.lead === 'b');
+  const roleA = $('#slot-a .slot-role'), roleB = $('#slot-b .slot-role');
+  if (roleA) roleA.textContent = state.curA ? (state.lead === 'a' ? 'LEADS' : 'supports') : '';
+  if (roleB) roleB.textContent = state.curB ? (state.lead === 'b' ? 'LEADS' : 'supports') : '';
+  const swap = $('#swap-lead');
+  if (swap) {
+    swap.disabled = !(state.curA && state.curB);
+    const label = state.curA && state.curB ? `Swap ${state.curA} and ${state.curB}` : 'Swap A and B';
+    swap.setAttribute('aria-label', label);
+    swap.title = label;
+  }
   updateRenderEnabled();
   const note = state.starters.find(s =>
     (s.a === state.curA && s.b === state.curB) || (s.a === state.curB && s.b === state.curA));
-  $('#pair-note').textContent = note ? note.note : '';
+  const noteEl = $('#pair-note');
+  noteEl.textContent = note ? note.note : 'Pick a starter or pairing on the left — or use Free.';
+  noteEl.className = note ? 'pair-note' : 'pair-note muted';
+  updateStarterSelection();
   if (followCaption) followLeadCaption(note);
 }
 
@@ -1053,9 +1155,12 @@ function renderSlot(which, name) {
     return;
   }
   el.innerHTML = `<span class="slot-label">${which.toUpperCase()}</span>
-    ${a.has_art ? `<img class="slot-art" src="/art/${encodeURIComponent(a.slug)}.jpg" alt="">` : '<div class="slot-noart"></div>'}
-    <div class="slot-name">${esc(a.artist)}</div>
-    <div class="slot-style muted">${esc(a.style || '')}</div>`;
+    ${a.has_art && a.slug ? `<img class="slot-art" src="/art/${encodeURIComponent(a.slug)}.jpg" alt="">` : `<div class="slot-art fx-mono">${esc(initials(a.artist))}</div>`}
+    <div class="slot-meta">
+      <span class="slot-role"></span>
+      <div class="slot-name">${esc(a.artist)}</div>
+      <div class="slot-style muted">${esc(a.style || '')}</div>
+    </div>`;
 }
 
 async function suggestCaption() {
@@ -1078,6 +1183,7 @@ function updateLyricsCount() {
   const v = $('#lyrics').value;
   const lines = v.split('\n').filter(l => l.trim() && !l.trim().startsWith('[')).length;
   el.textContent = v.trim() ? `${lines} sung lines · ${v.trim().length} chars` : '';
+  el.className = 'fx-count muted small';
 }
 
 async function writeLyrics() {
@@ -1109,19 +1215,178 @@ function updateVocalsNote() {
   const n = $('#vocals-note');
   if (!n) return;
   const has = $('#lyrics').value.trim().length > 0;
-  n.textContent = has ? 'vocals: on' : 'no lyrics → instrumental';
-  n.className = has ? 'small muted' : 'warn-text small';
+  n.textContent = has ? 'Vocals' : 'Instrumental';
+  n.className = has ? 'fx-vocals on' : 'fx-vocals off';
 }
 
 function updateCaptionCount() {
   const n = $('#caption').value.trim().length;
   const el = $('#caption-count');
-  el.textContent = `${n} chars`;
-  el.className = n === 0 ? 'muted' : (n < 200 || n > 450) ? 'warn-text' : 'muted';
+  el.textContent = `${n} chars · ideal 200–450`;
+  el.className = 'fx-count ' + (n > 0 && (n < 200 || n > 450) ? 'warn-text small' : 'muted small');
 }
 
 function updateRenderEnabled() {
   $('#render-btn').disabled = !($('#caption').value.trim() && state.curA && state.curB);
+}
+
+// Single source of truth for the duration control: slider, presets and the
+// initial render all go through here so the long-render warning and the
+// highlighted preset can never drift apart (the old preset buttons skipped
+// the hint update entirely).
+function applyDuration(value) {
+  let d = parseInt(value, 10);
+  if (!Number.isFinite(d)) return;
+  d = Math.min(600, Math.max(15, d));
+  const input = $('#dur-input');
+  if (String(input.value) !== String(d)) input.value = d;
+  $('#dur-val').textContent = d;
+  $$('.fx-preset').forEach(b => b.classList.toggle('active', String(b.dataset.d) === String(d)));
+  const hint = $('#render-hint');
+  if (d > 300) hint.textContent = `Long render: ~${d}s of audio takes roughly ${Math.round(d * 3.1 / 60)}-${Math.round(d * 4 / 60)} min wall time (measured RTF ~3.1 at 480s) and blocks the single music slot until done.`;
+  else if (hint.textContent.startsWith('Long render')) hint.textContent = '';
+}
+
+/* --------------------------------------- fusion in-place render result */
+
+function fxMeta(job) {
+  const bits = [];
+  if (job.duration_sec) bits.push(fmtElapsed(job.duration_sec));
+  if (job.seed != null) bits.push(`seed ${job.seed}`);
+  if (job.a && job.b) bits.push(`${job.a} × ${job.b}`);
+  return bits.join(' · ');
+}
+
+// Build (or skip) the in-place result card for the job queued from the
+// Fusion tab. Rebuilds only when the job id or status actually changed — the
+// 2.5s poll must never destroy a playing <audio>. Active statuses update only
+// the elapsed text in place (see updateFxResult).
+function renderFxResult(job) {
+  const box = $('#fx-result');
+  if (!box) return;
+  const sig = [job.status, job.cover_url || '', job.wall_s || 0].join('|');
+  if (box.dataset.jobId === job.id && box.dataset.sig === sig) return;
+  box.dataset.jobId = job.id;
+  box.dataset.status = job.status;
+  box.dataset.sig = sig;
+  const elapsed = fmtElapsed((Date.now() / 1000) - (job.started || job.created));
+  if (job.status === 'queued' || job.status === 'rendering') {
+    box.innerHTML = `
+      <div class="fx-card fx-res-card active">
+        <div class="fx-res-head">
+          <span class="add-spin" aria-hidden="true"></span>
+          <strong>${job.status === 'queued' ? 'Queued — waiting for the music slot' : 'Rendering…'}</strong>
+          <span class="fx-res-elapsed">${elapsed}</span>
+        </div>
+        <div class="fx-res-meta">${esc(fxMeta(job))}</div>
+        <div class="fx-indet"><div></div></div>
+        <div class="fx-res-actions">
+          <button type="button" class="fx-ghost fx-res-open">Open in Queue</button>
+          <button type="button" class="fx-ghost fx-res-dismiss">Dismiss</button>
+        </div>
+      </div>`;
+  } else if (job.status === 'done') {
+    const url = job.url || `/api/audio/${encodeURIComponent(job.id)}.mp3`;
+    const mono = `<div class="fx-res-art fx-mono" hidden>${esc(initials(job.a || job.b || jobTitle(job)))}</div>`;
+    const thumb = job.cover_url
+      ? `<img class="fx-res-art" src="${esc(job.cover_url)}" alt="">${mono}`
+      : `<div class="fx-res-art fx-mono">${esc(initials(job.a || job.b || jobTitle(job)))}</div>`;
+    const inPlayer = state.radio.ids.includes(job.id);
+    box.innerHTML = `
+      <div class="fx-card fx-res-card done">
+        <div class="fx-res-head">
+          <strong class="fx-res-title">${esc(jobTitle(job))}</strong>
+          <span class="fx-res-badge">✓ rendered</span>
+          <span class="fx-res-elapsed">${job.wall_s >= 1 ? 'took ' + fmtElapsed(job.wall_s) : ''}</span>
+        </div>
+        <div class="fx-res-body">
+          ${thumb}
+          <div class="fx-res-meta">${esc(fxMeta(job))}</div>
+        </div>
+        <audio controls preload="metadata" src="${esc(url)}"></audio>
+        <div class="fx-res-actions">
+          <button type="button" class="primary fx-res-add" data-id="${esc(job.id)}"${inPlayer ? ' disabled' : ''}>${inPlayer ? 'In player' : 'Add to player'}</button>
+          <button type="button" class="fx-ghost fx-res-open">Open in Queue</button>
+          <button type="button" class="fx-ghost fx-res-dismiss">Dismiss</button>
+        </div>
+      </div>`;
+    const coverImg = box.querySelector('img.fx-res-art');
+    if (coverImg) coverImg.onerror = () => {
+      coverImg.hidden = true;
+      const ph = box.querySelector('div.fx-res-art.fx-mono');
+      if (ph) ph.hidden = false;
+    };
+  } else if (job.status === 'failed') {
+    box.innerHTML = `
+      <div class="fx-card fx-res-card failed">
+        <div class="fx-res-head"><strong>Render failed</strong></div>
+        <div class="job-error">${esc(job.error || 'render failed')}</div>
+        <div class="fx-res-actions">
+          <button type="button" class="primary fx-res-retry" data-id="${esc(job.id)}">Try again</button>
+          <button type="button" class="fx-ghost fx-res-open">Open in Queue</button>
+          <button type="button" class="fx-ghost fx-res-dismiss">Dismiss</button>
+        </div>
+      </div>`;
+  } else {
+    return; // unknown status — leave the previous card alone
+  }
+  box.classList.remove('hidden');
+}
+
+// Poll-driven refresh of the result card: skip while the job is outside the
+// polling window, carry a playing <audio> across any rebuild, and tick the
+// elapsed clock in place for active statuses.
+function updateFxResult(force) {
+  const box = $('#fx-result');
+  if (!box) return;
+  if (!state.fxJobId || state.fxDismissed) { box.classList.add('hidden'); return; }
+  const job = state.jobs.find(j => j.id === state.fxJobId);
+  if (!job) return; // older than the 200-job window — keep whatever is showing
+  if (force) delete box.dataset.jobId;
+  const playing = box.querySelector('audio');
+  const wasPlaying = playing && !playing.paused && playing.currentTime > 0;
+  const src = playing ? playing.getAttribute('src') : null;
+  renderFxResult(job);
+  if (job.status === 'queued' || job.status === 'rendering') {
+    const el = box.querySelector('.fx-res-elapsed');
+    if (el) el.textContent = fmtElapsed((Date.now() / 1000) - (job.started || job.created));
+  }
+  if (wasPlaying && playing) {
+    const slot = [...box.querySelectorAll('audio')].find(a => a.getAttribute('src') === src);
+    if (slot) slot.replaceWith(playing);
+    else playing.pause();
+  }
+}
+
+function dismissFxResult() {
+  state.fxDismissed = true;
+  state.fxJobId = null;
+  const box = $('#fx-result');
+  if (box) {
+    box.innerHTML = '';
+    box.classList.add('hidden');
+    delete box.dataset.jobId;
+    delete box.dataset.status;
+  }
+}
+
+// "Try again" on a failed render: re-POST the exact body that failed.
+async function retryFxRender() {
+  const body = state.fxBody;
+  if (!body) return toast('nothing to retry — queue a new render');
+  try {
+    const d = await api('/api/jobs/music', { method: 'POST', body: JSON.stringify(body) });
+    state.fxJobId = d.job_id;
+    state.fxBody = body;
+    state.fxDismissed = false;
+    renderFxResult({
+      id: d.job_id, kind: 'music', status: 'queued', created: Date.now() / 1000,
+      duration_sec: body.duration_sec, seed: body.seed,
+      a: state.curA, b: state.curB, lead: state.lead, label: body.label,
+    });
+    toast('render queued');
+    startPolling(true);
+  } catch (e) { toast('queue failed: ' + e.message); }
 }
 
 /* ---------------------------------------------------------------- covers */
@@ -1227,6 +1492,7 @@ async function pollJobs() {
     h.textContent = `${j.kind === 'music' ? '♪' : '▣'} ${j.status} ${el}`;
   } else h.textContent = '';
   renderJobs();
+  updateFxResult();
   renderCoverResults();
   // the finished-music set changed? That is the only time /api/library can
   // differ — fetch it then, not on every 2.5 s poll (covers are included so a
@@ -1612,11 +1878,33 @@ function renderLibrary() {
     state.radio.exporting ? '1' : '0',
     state.library.map(j => j.id + ':' + (j.cover_url || '')).join('|'),
     ($('#lib-search') || {}).value || '',
+    state.libFilter,
   ].join('\u0001');
   if (sig === libSig) return; // the 2.5 s poll must not rebuild the DOM for no reason
   libSig = sig;
   renderPlayerRows();
   renderTrackRows();
+}
+
+/* Shared meta line for a track row: pair · lead · duration (never a leading dot). */
+function trackMetaText(j) {
+  const parts = [];
+  if (j.a && j.b) parts.push(`${j.a} × ${j.b}`);
+  else if (j.a || j.b) parts.push(j.a || j.b);
+  if (j.lead) parts.push(`Lead ${String(j.lead).toUpperCase()}`);
+  if (j.duration_sec) parts.push(fmtElapsed(j.duration_sec));
+  return parts.join(' · ');
+}
+
+/* Thumbnail with a monogram underneath: a broken/missing cover falls back to
+   the initials tile instead of an empty black square (img.thumb-img hides on
+   error via the capture listener in bindUI). */
+function thumbHtml(j) {
+  const mono = esc(initials(j.a || j.b || jobTitle(j)));
+  const img = j.cover_url
+    ? `<img class="lib-thumb thumb-img" src="${esc(j.cover_url)}" loading="lazy" alt="">`
+    : '';
+  return `<span class="lib-thumb-wrap"><span class="lib-thumb fx-mono">${mono}</span>${img}</span>`;
 }
 
 function renderPlayerRows() {
@@ -1632,45 +1920,51 @@ function renderPlayerRows() {
   $('#lp-empty').classList.toggle('hidden', !!state.radio.ids.length);
   $('#lp-exporting').classList.toggle('hidden', !state.radio.exporting);
   box.innerHTML = resolved.map((j, i) => {
+    const id = state.radio.ids[i];
     if (!j) return `
-    <div class="lp-row missing" data-id="${esc(state.radio.ids[i])}">
+    <div class="lp-row missing" data-id="${esc(id)}">
       <span class="lp-order">${i + 1}</span>
+      <span class="lib-thumb-wrap"><span class="lib-thumb fx-mono">?</span></span>
       <div class="lrow-copy">
         <div class="lrow-title muted">track unavailable — job missing</div>
-        <div class="lrow-artist muted">${esc(state.radio.ids[i])}</div>
+        <div class="lrow-artist muted">${esc(id)}</div>
       </div>
       <span class="lrow-actions">
-        <button class="small danger lp-remove" data-id="${esc(state.radio.ids[i])}" title="remove from the player">remove</button>
+        <button type="button" class="lib-icon-btn lp-remove danger-text" data-id="${esc(id)}" aria-label="Remove from the player" title="Remove from the player">Remove</button>
       </span>
     </div>`;
     return `
     <div class="lp-row" data-id="${j.id}">
       <span class="lp-order">${i + 1}</span>
+      ${thumbHtml(j)}
       <div class="lrow-copy">
         <div class="lrow-title">${esc(jobTitle(j))}</div>
-        <div class="lrow-artist muted">${esc(j.a && j.b ? `${j.a} × ${j.b}` : '')}</div>
+        <div class="lrow-artist muted">${esc(trackMetaText(j))}</div>
       </div>
       <span class="lrow-actions">
-        <button class="small lp-up" data-id="${j.id}" ${i === 0 ? 'disabled' : ''} title="move up">↑</button>
-        <button class="small lp-down" data-id="${j.id}" ${i === resolved.length - 1 ? 'disabled' : ''} title="move down">↓</button>
-        <button class="small danger lp-remove" data-id="${j.id}" title="remove from the player">remove</button>
+        <button type="button" class="lib-icon-btn lp-up" data-id="${j.id}" ${i === 0 ? 'disabled' : ''} aria-label="Move up" title="Move up">↑</button>
+        <button type="button" class="lib-icon-btn lp-down" data-id="${j.id}" ${i === resolved.length - 1 ? 'disabled' : ''} aria-label="Move down" title="Move down">↓</button>
+        <button type="button" class="lib-icon-btn lp-remove danger-text" data-id="${j.id}" aria-label="Remove from the player" title="Remove from the player">Remove</button>
       </span>
     </div>`;
   }).join('');
 }
 
-/* One library/picker row — shared by the Library tab and the add-picker. */
-function trackRowHtml(j, pubSet) {
+/* One library/picker row — shared by the Library tab and the add-picker.
+   picker=true hides the details (i) button: the modal already owns its space. */
+function trackRowHtml(j, pubSet, picker = false) {
   const pub = pubSet.has(j.id);
   return `
     <div class="lib-row ${pub ? 'published' : ''}" data-id="${j.id}">
-      ${j.cover_url ? `<img class="lib-thumb" src="${esc(j.cover_url)}" loading="lazy" alt="">` : '<div class="lib-thumb lib-noart">♪</div>'}
+      ${thumbHtml(j)}
       <div class="lrow-copy">
         <div class="lrow-title">${esc(jobTitle(j))}</div>
-        <div class="lrow-artist muted">${esc(j.a && j.b ? `${j.a} × ${j.b}` : (j.a || j.b || ''))}${j.lead ? ` · ${String(j.lead).toUpperCase()} leads` : ''}</div>
+        <div class="lrow-artist muted">${esc(trackMetaText(j))}</div>
       </div>
-      <span class="lib-dur muted small">${j.duration_sec ? fmtElapsed(j.duration_sec) : ''}</span>
-      <button class="small ${pub ? 'danger lib-unpublish' : 'primary lib-publish'}" data-id="${j.id}" title="toggle this track in the radio player">${pub ? 'in player' : 'add to player'}</button>
+      <span class="lrow-actions">
+        ${picker ? '' : `<button type="button" class="lib-icon-btn lib-info" data-id="${esc(j.id)}" aria-label="Track details" title="Track details">i</button>`}
+        <button type="button" class="lib-toggle ${pub ? 'in lib-unpublish' : 'add lib-publish'}" data-id="${esc(j.id)}" title="${pub ? 'remove from the radio player' : 'add to the radio player'}">${pub ? '✓ In player' : 'Add to player'}</button>
+      </span>
     </div>`;
 }
 
@@ -1687,9 +1981,30 @@ function renderTrackRows() {
   const q = (($('#lib-search') || {}).value || '').trim();
   const pub = new Set(state.radio.ids);
   const all = state.library;
-  const list = all.filter(j => trackMatches(j, q));
-  $('#lib-count').textContent = `${list.length} of ${all.length} finished tracks`;
-  box.innerHTML = list.length ? list.map(j => trackRowHtml(j, pub)).join('') : '<p class="muted">No finished music jobs yet.</p>';
+  let list = all;
+  if (state.libFilter === 'inplayer') list = list.filter(j => pub.has(j.id));
+  else if (state.libFilter === 'notplayer') list = list.filter(j => !pub.has(j.id));
+  list = list.filter(j => trackMatches(j, q));
+  const filtering = !!q || state.libFilter !== 'all';
+  $('#lib-count').textContent = filtering
+    ? `${list.length} of ${all.length} finished tracks`
+    : `${all.length} finished tracks`;
+  const empty = $('#lib-empty');
+  if (list.length) {
+    box.innerHTML = list.map(j => trackRowHtml(j, pub)).join('');
+    empty.classList.add('hidden');
+    empty.innerHTML = '';
+    return;
+  }
+  box.innerHTML = '';
+  empty.classList.remove('hidden');
+  if (!all.length) {
+    empty.innerHTML = `No finished tracks yet.<br><button type="button" class="lib-empty-act" data-act="fusion">Open Fusion →</button>`;
+  } else if (q) {
+    empty.innerHTML = `No tracks match “${esc(q)}”<br><button type="button" class="lib-empty-act" data-act="clear">Clear search</button>`;
+  } else {
+    empty.innerHTML = `No tracks in this view.<br><button type="button" class="lib-empty-act" data-act="clear">Clear search</button>`;
+  }
 }
 
 /* Shared click handler for #lib-rows and #picker-rows: the row button toggles
@@ -1699,6 +2014,7 @@ function renderTrackRows() {
 async function onTrackListClick(e) {
   const b = e.target.closest('button');
   if (!b || b.disabled) return;
+  if (b.classList.contains('lib-info')) { openJobById(b.dataset.id); return; }
   const want = !state.radio.ids.includes(b.dataset.id);
   try {
     await setPublished(b.dataset.id, want);
@@ -1741,7 +2057,7 @@ function renderPickerRows() {
   const all = state.library;
   const list = all.filter(j => trackMatches(j, q));
   $('#picker-count').textContent = `${state.radio.ids.length} in player · ${all.length} finished tracks`;
-  box.innerHTML = list.length ? list.map(j => trackRowHtml(j, pub)).join('') : '<p class="muted">No finished music jobs yet.</p>';
+  box.innerHTML = list.length ? list.map(j => trackRowHtml(j, pub, true)).join('') : '<p class="muted">No finished music jobs yet.</p>';
 }
 
 /* ------------------------------------------------- export-aware apply */
@@ -2009,6 +2325,13 @@ function bindUI() {
 
   $$('#src-seg button').forEach(b => b.addEventListener('click', () => setSrc(b.dataset.src)));
 
+  // pairing-mode filter (Compatible / Contrast) inside the Pairings segment
+  $$('.fx-mode-filter .fx-chip').forEach(b => b.addEventListener('click', () => {
+    state.pairingMode = b.dataset.mode;
+    $$('.fx-mode-filter .fx-chip').forEach(x => x.classList.toggle('active', x === b));
+    loadPairings(state.pairingMode);
+  }));
+
   $('#focus-artist').addEventListener('change', e => selectFocusArtist(e.target.value.trim()));
   $('#focus-artist').addEventListener('keydown', e => {
     if (e.key === 'Enter') { e.preventDefault(); selectFocusArtist(e.target.value.trim()); }
@@ -2026,28 +2349,25 @@ function bindUI() {
       if (state.byName[v]) { if (id === '#free-a') setPair(v, state.curB); else setPair(state.curA, v); }
     });
 
-  $('#lead-a').addEventListener('click', () => setLead('a'));
-  $('#lead-b').addEventListener('click', () => setLead('b'));
-  // clicking either artist's picture selects that side as the lead
+  // clicking either artist's card (or pressing Enter/Space on it) selects
+  // that side as the lead; the swap button flips the pair orientation
   $('#slot-a').title = 'click to make A the lead';
   $('#slot-b').title = 'click to make B the lead';
   $('#slot-a').addEventListener('click', () => setLead('a'));
   $('#slot-b').addEventListener('click', () => setLead('b'));
+  for (const [id, lead] of [['#slot-a', 'a'], ['#slot-b', 'b']]) {
+    $(id).addEventListener('keydown', e => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setLead(lead); }
+    });
+  }
+  $('#swap-lead').addEventListener('click', swapPair);
 
   $('#suggest-btn').addEventListener('click', suggestCaption);
   $('#caption').addEventListener('input', () => { state.captionEdited = true; updateCaptionCount(); updateRenderEnabled(); });
 
-  $('#dur-input').addEventListener('input', e => {
-    const d = parseInt(e.target.value, 10);
-    $('#dur-val').textContent = d;
-    const hint = $('#render-hint');
-    if (d > 300) hint.textContent = `Long render: ~${d}s of audio takes roughly ${Math.round(d * 3.1 / 60)}-${Math.round(d * 4 / 60)} min wall time (measured RTF ~3.1 at 480s) and blocks the single music slot until done.`;
-    else if (hint.textContent.startsWith('Long render')) hint.textContent = '';
-  });
-  $$('.preset').forEach(b => b.addEventListener('click', () => {
-    $('#dur-input').value = b.dataset.d;
-    $('#dur-val').textContent = b.dataset.d;
-  }));
+  $('#dur-input').addEventListener('input', e => applyDuration(e.target.value));
+  $$('.fx-preset').forEach(b => b.addEventListener('click', () => applyDuration(b.dataset.d)));
+  applyDuration($('#dur-input').value); // highlight the default preset (3:20)
   $('#seed-dice').addEventListener('click', () => { $('#seed').value = Math.floor(Math.random() * 1e6); });
   $('#cover-dice').addEventListener('click', () => { $('#cover-seed').value = Math.floor(Math.random() * 1e6); });
 
@@ -2059,6 +2379,8 @@ function bindUI() {
   $('#lyrics-btn').addEventListener('click', writeLyrics);
   updateVocalsNote();
   updateLyricsCount();
+  updateCaptionCount();
+  refreshPairUI(false);
 
   $('#render-btn').addEventListener('click', async () => {
     const body = {
@@ -2074,9 +2396,17 @@ function bindUI() {
     $('#render-hint').textContent = 'queueing…';
     try {
       const d = await api('/api/jobs/music', { method: 'POST', body: JSON.stringify(body) });
-      $('#render-hint').textContent = `queued as ${d.job_id}`;
-      toast('render queued — watch the Queue tab');
-      switchTab('queue');
+      // in-place result: stay on the Fusion tab, track the job in #fx-result
+      state.fxJobId = d.job_id;
+      state.fxBody = body;
+      state.fxDismissed = false;
+      $('#render-hint').textContent = '';
+      toast('render queued');
+      renderFxResult({
+        id: d.job_id, kind: 'music', status: 'queued', created: Date.now() / 1000,
+        duration_sec: body.duration_sec, seed: body.seed,
+        a: body.a, b: body.b, lead: body.lead, label: body.label,
+      });
       startPolling(true);
     } catch (e) {
       $('#render-hint').textContent = e.message;
@@ -2084,11 +2414,40 @@ function bindUI() {
     } finally { updateRenderEnabled(); }
   });
 
+  // in-place result card actions (delegated: the card rebuilds on status change)
+  setInterval(() => {
+    const job = state.jobs.find(j => j.id === state.fxJobId);
+    if (!job || (job.status !== 'queued' && job.status !== 'rendering')) return;
+    const el = document.querySelector('#fx-result .fx-res-elapsed');
+    if (el) el.textContent = fmtElapsed((Date.now() / 1000) - (job.started || job.created));
+  }, 1000);
+
+  $('#fx-result').addEventListener('click', async e => {
+    const b = e.target.closest('button');
+    if (!b || b.disabled) return;
+    if (b.classList.contains('fx-res-open')) { switchTab('queue'); return; }
+    if (b.classList.contains('fx-res-dismiss')) { dismissFxResult(); return; }
+    if (b.classList.contains('fx-res-add')) {
+      try {
+        await setPublished(b.dataset.id, true);
+        toast('added to the player');
+        updateFxResult(true);
+      } catch (err) { toast('player update failed: ' + err.message); }
+      return;
+    }
+    if (b.classList.contains('fx-res-retry')) retryFxRender();
+  });
+
   $('#cover-btn').addEventListener('click', genCover);
   $('#add-artist-btn')?.addEventListener('click', openAddArtist);
 
-  // First-run setup: start (user-triggered) and cooperative stop
+  // First-run setup: start (user-triggered), then cooperative stop / dismiss
+  $('#setup-dismiss')?.addEventListener('click', () => {
+    try { localStorage.setItem('radio_setup_dismissed', setupSig(state.setup)); } catch { /* ignore */ }
+    renderSetup();
+  });
   $('#setup-start')?.addEventListener('click', async () => {
+    try { localStorage.removeItem('radio_setup_dismissed'); } catch { /* ignore */ }
     try {
       await api('/api/setup/start', { method: 'POST', body: '{}' });
       toast('provisioning started');
@@ -2113,6 +2472,24 @@ function bindUI() {
 
   // Library: search + per-row player actions (event delegation; rows re-render)
   $('#lib-search')?.addEventListener('input', renderLibrary);
+  $('#lib-filter')?.addEventListener('click', e => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    state.libFilter = b.dataset.filter;
+    $$('#lib-filter button').forEach(x => x.classList.toggle('active', x === b));
+    renderLibrary();
+  });
+  $('#lib-empty')?.addEventListener('click', e => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.dataset.act === 'fusion') { switchTab('fusion'); return; }
+    if (b.dataset.act === 'clear') {
+      $('#lib-search').value = '';
+      state.libFilter = 'all';
+      $$('#lib-filter button').forEach(x => x.classList.toggle('active', x.dataset.filter === 'all'));
+      renderLibrary();
+    }
+  });
   $('#picker-search')?.addEventListener('input', renderPickerRows);
   $('#picker-done')?.addEventListener('click', closeLibraryPicker);
   $('#lib-picker')?.addEventListener('click', e => { if (e.target.id === 'lib-picker') closeLibraryPicker(); });
@@ -2138,6 +2515,10 @@ function bindUI() {
   });
   // the Library tab's track list AND the add-picker share one handler
   $('#lib-rows').addEventListener('click', onTrackListClick);
+  document.addEventListener('error', e => {
+    const t = e.target;
+    if (t && t.tagName === 'IMG' && t.classList.contains('thumb-img')) t.style.display = 'none';
+  }, true);
   $('#picker-rows').addEventListener('click', onTrackListClick);
 
   $('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeModal(); });
@@ -2197,6 +2578,14 @@ function bindUI() {
   // into radio_playback would clobber the job-preview resume.
   function isRadioAudio(t) { return !!(t && t.closest && t.closest('#radio-root')); }
   document.addEventListener('play', e => { if (e.target.tagName === 'AUDIO' && !isRadioAudio(e.target)) savePlayback(e.target); }, true);
+  // one preview audio at a time across the desk (queue, library, fusion result)
+  document.addEventListener('play', e => {
+    const t = e.target;
+    if (!t || t.tagName !== 'AUDIO' || isRadioAudio(t)) return;
+    if (!t.closest('#job-list, #lib-rows, #fx-result')) return;
+    document.querySelectorAll('#job-list audio, #lib-rows audio, #fx-result audio')
+      .forEach(a => { if (a !== t && !a.paused) a.pause(); });
+  }, true);
   document.addEventListener('pause', e => { if (e.target.tagName === 'AUDIO' && !isRadioAudio(e.target)) savePlayback(e.target); }, true);
   document.addEventListener('ended', e => {
     if (e.target.tagName !== 'AUDIO' || isRadioAudio(e.target)) return;
