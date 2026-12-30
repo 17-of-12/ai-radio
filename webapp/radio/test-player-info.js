@@ -18,6 +18,8 @@
  *   G. all strings are escaped (no raw HTML injection into the dialog)
  *   H. missing radio-info.json bails silently (music still plays)
  *   I. window.RADIO_DESK adds the "open in fusion desk" link, and only then
+ *   I2. embed.js marks a framed page .embedded but NEVER enables RADIO_DESK;
+ *      a plain iframe embed stays listen-only (no desk chrome)
  *   J. manage mode: remove button + desk-manage chrome
  *   L. manage-mode drag reorder: grip, row job ids, DnD sequence, keyboard
  *   M. manage-mode drag fixes: dragStart/dragEnd desk feedback, drop side
@@ -1048,6 +1050,32 @@ function decoratedRows(rowsEl) {
     const jobId = infoDoc.tracks[0].job_id;
     check('desk link present when framed desk embed has RADIO_DESK',
       html.includes('Open in fusion desk') && html.includes('/?job=' + encodeURIComponent(jobId)), jobId);
+  }
+
+  /* ---- I2. embed.js: framed public player stays listen-only ---- */
+  console.log('\nI2. embed.js framed public player is listen-only');
+  {
+    const embedSrc = fs.readFileSync(__dirname + '/assets/embed.js', 'utf8');
+    const seen = [];
+    const win = { self: {}, top: {} };
+    const doc = { documentElement: { classList: { add(c) { seen.push(c); } } } };
+    new Function('window', 'document', embedSrc)(win, doc);
+    check('embed.js adds the embedded class when framed', seen.includes('embedded'));
+    check('embed.js never sets RADIO_DESK', !Object.prototype.hasOwnProperty.call(win, 'RADIO_DESK'));
+    const env = freshEnv({ playlist, jsonInfo: infoDoc, embedded: true });
+    await sleep(30);
+    check('framed public embed: no desk-add / drag / rm chrome',
+      !env.doc.body.querySelector('#desk-add')
+      && !(env.doc.documentElement.className || '').includes('desk-manage')
+      && env.rowsEl.querySelectorAll('.rm-btn').length === 0
+      && env.rowsEl.querySelectorAll('.drag-btn').length === 0);
+    check('framed public embed keeps info + download buttons',
+      env.rowsEl.querySelectorAll('.info-btn').length === n
+      && env.rowsEl.querySelectorAll('.dl-btn').length === n);
+    env.rowsEl.querySelectorAll('.row')[0].querySelector('.info-btn').dispatch('click', {});
+    const html = env.doc.body.querySelector('#track-info').innerHTML;
+    check('framed public embed has no Open in fusion desk link',
+      !html.includes('Open in fusion desk'));
   }
 
   /* ---- J. manage mode: embedded in the desk's Radio tab iframe ---- */

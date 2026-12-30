@@ -84,10 +84,11 @@
 
   /* Fusion desk manage mode: the app copy running in the desk's Radio tab
      gets first-class add/remove affordances. Inline (window.RADIO_INLINE) it
-     is always managed unless ?local; the legacy ?embed iframe path keeps the
-     old RADIO_DESK + framed check. Messages go to the desk SPA (AIRadio.handle
-     inline, postMessage for the iframe); the desk owns the picker and all
-     mutations. Standalone and ?local pages keep today's behaviour: manageMode()
+     is always managed unless ?local; a host page may still opt into the old
+     framed integration by setting RADIO_DESK explicitly (embed.js does NOT).
+     Messages go to the desk SPA (AIRadio.handle inline, postMessage for an
+     explicit framed host); the desk owns the picker and all mutations.
+     Standalone iframe embeds and ?local pages are listen-only: manageMode()
      is false and none of this changes the page. */
   function manageMode() {
     if (window.RADIO_INLINE) return !localMode();
