@@ -653,6 +653,17 @@ def add_artist(catalog_dir, name, hint='', llm_api=None, llm_model=None, log=Non
             else:
                 emit('art', 'skipped', 'no artwork found')
 
+        # Fail loudly when nothing corroborates the artist: a typo has no
+        # MusicBrainz match and no iTunes tracks, and writing a caption for it
+        # would add a bogus roster entry with invented style/traits.
+        if not mbid and not itracks:
+            msg = (f'MusicBrainz was unavailable and iTunes returned no tracks for “{name}” — '
+                   f'check the spelling and try again' if mb_unavailable else
+                   f'no match for “{name}” on MusicBrainz or iTunes — check the spelling')
+            emit('search' if mb_unavailable else 'tracks', 'failed', msg)
+            log(f'not found: {name}')
+            raise AddError(msg)
+
         # 3. caption (description) + style/traits
         emit('caption', 'running', 'qwen4')
         log('caption: qwen4')

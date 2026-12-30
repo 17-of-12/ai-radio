@@ -78,8 +78,11 @@ ships through the release pipeline below; janitorial passes should keep these in
   do not push dev history or force-push `main`.
 - **Deploy pitfall (rsync).** Syncing the release tree onto the host must exclude the
   runtime export inside `webapp/radio/` — `tracks/`, `covers/`, `assets/covers/`,
-  `playlist.js`, `radio-info.json` — or the live 7-track station is wiped. Restore with
-  `export_radio.py`; the exact command is in the private `DEPLOY.md`.
+  `playlist.js`, `radio-info.json` — or the live station is wiped, AND must exclude
+  `fusion/` (the release tree ships the 22-artist public subset; a 2026-12-30 rsync
+  without `--exclude 'fusion/'` replaced the host's live roster and desk-added artists
+  had to be recovered — see DEPLOY.md). Restore the export with `export_radio.py`; the
+  exact command is in the private `DEPLOY.md`.
 - **Private files in the dev tree.** `DEPLOY.md` and `DEPLOY-HOSTS.md` (ignored via
   `.git/info/exclude` locally) carry hostnames/paths and must never be committed or
   shipped. `fusion/artist_meta.csv` is an untracked regenerated mirror — decide whether to
