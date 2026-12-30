@@ -10,7 +10,7 @@
    <dialog> with the track's chips, per-artist attribution (style, about,
    links) and the lyrics.
 
-   Rules that keep it safe next to the bundle (RELEASE_PLAN.md §D / §H):
+   Rules that keep it safe next to the bundle:
    - rows are matched to window.FUSION_PLAYLIST by index; rows past the end
      of the playlist (user-added local MP3s) get nothing
    - decoration is skipped entirely in ?local mode, and any row whose cover
@@ -1087,7 +1087,16 @@
   function loadInfo() {
     return fetch(INFO_URL, { cache: 'no-store' })
       .then(function (r) {
-        if (!r || !r.ok) throw new Error('radio-info.json status');
+        if (!r || !r.ok) {
+          /* Consume/cancel the error body: over HTTP/1.1 keep-alive a
+             discarded fetch response to a no-store 404 stays pending in
+             Chromium forever (and blocks networkidle in real browsers). */
+          try {
+            if (r && r.body && r.body.cancel) { r.body.cancel(); }
+            else if (r && r.text) { r.text().catch(function () {}); }
+          } catch (e) {}
+          throw new Error('radio-info.json status');
+        }
         return r.json();
       })
       .then(function (data) {
@@ -1106,7 +1115,10 @@
     infoLoading = true;
     loadInfo()
       .then(function () { infoLoading = false; decorateRows(); })
-      .catch(function () { infoLoading = false; });
+      .catch(function () {
+        infoLoading = false;
+        lastMissing = '';   // transient failure: allow the next decorateRows to retry
+      });
   }
 
   loadInfo()

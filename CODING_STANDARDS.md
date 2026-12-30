@@ -8,9 +8,8 @@ code wins — and you fix this file in the same commit.
 
 This file is committed to the public repository. It must stay public-safe:
 no internal addresses, no internal hostnames, no credentials, no operator
-file paths. The production deployment's private runbook (a gitignored
-`DEPLOY.md` at the repo root of the private working tree) holds the
-deployment specifics; this file references it by name only.
+file paths. Deployment specifics belong in the operator's private runbook,
+not in this file.
 
 ## 0. Ground rules
 
@@ -61,59 +60,17 @@ deployment specifics; this file references it by name only.
   `python3 webapp/server.py`. Do not add third-party Python dependencies.
   The player test harness runs on plain Node with no packages.
 
-## 0.5 Live production environment
+## 0.5 Deployment invariant checks
 
-The production deployment is **LIVE and user-driven**. The operator uses
-the station daily, so the catalog, the track library, the cover art, and
-the job store change every day by legitimate product use. Daily change is
-**expected activity, not drift**: an audit that pins a snapshot of the
-catalog, library, or art will file a false finding every day. Auditors and
-agents working against the live deployment therefore check **invariants**
-— properties that hold no matter what the user does — and never check
-snapshot equality against a previously recorded state.
-
-The ten invariants of the live deployment:
-
-1. The service is alive: the app unit is active, the web port is
-   listening, and it is not crash-looping (bounded restart count per day).
-2. The auth gate holds: unauthenticated desk API calls are rejected
-   (401), and an authenticated session works (the password is read into a
-   shell variable on the app host and never printed or transferred).
-3. The core API answers: the catalog lists at least the public floor of
-   artists (a floor, never a ceiling — the count grows with use), the
-   deterministic fusion draft for the README pair is nonempty, the job
-   list parses, and the radio playlist endpoint answers.
-4. The approval-gated player content is the PUBLIC 17of12.tech/radio
-   static page (the curated 7-track list, pinned in the nightly scan);
-   the live desk station playlist is operator-owned — freely curated,
-   reported as activity, never pinned, never filed (including count
-   drops).
-5. The exported player is self-consistent: the generated playlist parses,
-   every track source exists on disk, and the player metadata covers
-   every approved track.
-6. The configured model backends answer their non-rendering contract
-   routes (model-listing / health routes — checks that cost no GPU time).
-7. The runtime state files parse (job store, catalog JSONL) and no job is
-   stuck in a transitional state past a generous bound (a stuck job is a
-   WATCH — the GPU may legitimately be busy).
-8. Deployed CODE matches the release build (code files only — runtime
-   data, catalog, art, and the player export are excluded by design).
-9. Counts only move up: a drop in any tracked count is a cliff to verify
-   as intentional; growth is reported as activity and never filed.
-10. The public surfaces hold: the separately-hosted static station page
-    serves the same approved tracks in the same order, the noindex/robots
-    posture is intact, and the public proxy does not bypass the desk auth
-    gate.
-
-The PUBLIC 17of12.tech/radio static page (the curated 7-track list) is
-the only approval-gated player content. The live desk station playlist
-is operator-owned and freely curated — auditors and agents must report
-it as activity, never pin it, and never file a finding for changes to
-it. Everything else in the live deployment is expected to move. Audits
-of the live deployment are **read-only, zero-GPU-cost, and never restart
-the service**: no job submission, no rendering, no roster setup, no
-export — a read-only audit that spends GPU time or touches state is
-defective, not thorough.
+Deployment-specific details (hosts, paths, credentials, the approved static
+station playlist) belong in the operator's private runbook, never here. Audits
+of a live deployment are **read-only** and zero-GPU-cost: verify the service and
+port are alive, the auth boundary holds (unauthenticated desk APIs 401, public
+player 200 when `RADIO_PUBLIC=1`), the public player is self-consistent with its
+export, runtime state files parse with no job stuck in a transitional state,
+and deployed code matches the release build. Report only invariant violations;
+legitimate daily catalog/library/art changes are activity, not drift. Never
+submit renders, run setup, restart services or mutate state during an audit.
 
 ## 1. Naming
 
@@ -206,6 +163,14 @@ read by the app process from the environment that starts `webapp/server.py`
 | `RADIO_PASSWORD_FILE` | unset | `server.py` — desk password from a `0600` file; unreadable/empty file stops startup |
 | `RADIO_PASSWORD` | unset | `server.py` — desk password directly; takes precedence over the file |
 | `RADIO_PUBLIC` | `1` | `server.py` — `1` serves `/radio/` without login; `0` applies the desk login to the player too |
+| `RADIO_TRUSTED_PROXIES` | empty | `server.py` — proxy IPs/CIDRs whose `X-Forwarded-For`/`X-Forwarded-Proto` headers are trusted; empty ignores forwarded headers |
+| `RADIO_ALLOWED_HOSTS` | empty | `server.py` — extra public hostnames accepted in `Host` (loopback and a concrete `RADIO_HOST` are always allowed) |
+| `RADIO_ALLOW_OPEN` | unset | `server.py` — explicit opt-in to bind a non-loopback host with no password (`1`) |
+| `MAX_MUSIC_QUEUE` | `25` | `server.py` — active (queued + rendering) music job cap (429 beyond) |
+| `MAX_IMAGE_QUEUE` | `100` | `server.py` — active cover/mashup-cover cap (429 beyond) |
+| `MAX_CONCURRENT_REQUESTS` | `64` | `server.py` — concurrent request handler cap (503 when saturated) |
+| `REQUEST_HEADER_TIMEOUT_S` | `15` | `server.py` — deadline for reading request line + headers |
+| `BODY_READ_TIMEOUT_S` | `15` | `server.py` — deadline for reading a request body |
 | `DATA_DIR` | `webapp/data` | `server.py` — jobs, audio, covers, playlist order (`jobs.json`, `radio_playlist.json`) |
 | `CATALOG_DIR` | repository root | `server.py` — parent of `fusion/` and `art/` |
 | `ARCHIVE_DIR` | `~/.local/share/ai-radio/library` | `server.py` — backup copies of tracks, kept after job deletion |
@@ -231,12 +196,12 @@ mode.
   finding. Conversely, a 401 on `/radio/` is only correct if the deployment
   deliberately set `RADIO_PUBLIC=0`.
 - **C3 Playlist approval.** The deployed playlist equals the
-  operator-approved list recorded in the private runbook (`DEPLOY.md`),
-  exactly and in order: the ids in the deployed `data/radio_playlist.json`
-  must equal the approved ids, and the exported `webapp/radio/playlist.js`
-  must carry the same ordered list. This check is written generically on
-  purpose — it compares the deployment against the runbook's list; track ids
-  are never hardcoded in this file. Failure mode: any added, removed, or
+  operator-approved list recorded in the operator's private runbook, exactly
+  and in order: the ids in the deployed `data/radio_playlist.json` must equal
+  the approved ids, and the exported `webapp/radio/playlist.js` must carry the
+  same ordered list. This check is written generically on purpose — it
+  compares the deployment against the runbook's list; track ids are never
+  hardcoded in this file. Failure mode: any added, removed, or
   reordered track is unapproved change — a HIGH finding.
 - **C4 Backend contracts.** Each configured backend answers on its contract
   route without rendering: music `POST /v1/tasks/run` (contract per
@@ -257,27 +222,27 @@ mode.
 
 ## 7. Test requirements
 
-- The player harness is the only automated suite:
-  `node webapp/radio/test-player-info.js` from the repo root. A fresh
-  checkout runs it against a self-contained fixture and must pass with no
-  setup; it also accepts a real player directory (non-empty `playlist.js` +
-  `radio-info.json`) as `argv[2]`.
-- The Python app has no pytest and no package manifest. Python changes are
-  verified by running the app (`python3 webapp/server.py` in a fresh
-  checkout, no pip install) and the manual check steps in AGENTS.md
-  (catalog count, fusion draft, the contract checks in section 6).
+- The canonical full gate is `python3 webapp/tests/run_all.py` from the repo
+  root (dev tree or release tree): Python contract tests (`test_desk.py`), unit
+  checks (`test_units.py`), cover-isolation, job-store recovery
+  (`test_job_store_recovery.py`), the Node player harness
+  (`webapp/radio/test-player-info.js`) and `test_radio_validate.js`. Stdlib-only,
+  stub backends, no GPU; any failure exits non-zero.
+- The player harness also accepts a real player directory (non-empty
+  `playlist.js` + `radio-info.json`) as `argv[2]`.
 - Backend contract changes must be pinned by `backends/check.py` (and, for
-  render behavior, by an approved `backends/smoke.py` 15-second job — it
-  costs GPU time, so ask first).
+  render behavior, an approved `backends/smoke.py` 15-second job — it costs GPU
+  time, so ask first).
 - Full harness green before commit. Zero failures, not "no new failures".
 
 ## 8. Deployment model
 
-Production is a plain release tree — built from the repo by
-`webapp/publish_repo.py`, containing no `.git` — on an app host behind a
+Production is a plain deployment tree — built from the repo by
+`webapp/publish_repo.py` (the published snapshot has a fresh single-commit
+`.git`; a deployed app host receives the files without `.git`) — behind a
 reverse proxy; the desk and its API are password-gated, and the exported
 player (`/radio/`) is public by default. Publishing to the public GitHub
 remote goes through the release build plus its PR flow; agents never deploy
 to the production host. Deployment specifics (host paths, the approved
-playlist list, credentials handling) live in the gitignored private runbook
-(`DEPLOY.md`), not in this file.
+playlist list, credentials handling) live in the operator's private runbook,
+not in this file.

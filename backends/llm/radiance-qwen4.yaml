@@ -5,7 +5,7 @@
 # (radiance-qwen4.service mounts /srv/models/rad as /models).
 server:
   log: info
-  host: 0.0.0.0        # listens on all interfaces — firewall or bind to your LAN address
+  host: 127.0.0.1      # loopback by default (Radiance has no auth); expose only behind an authenticating proxy/firewall
   port: 8081
   kernels: libr4d,libavx,libref   # hardware-specific: kernel set for the reference AMD GPU
   download-dir: /models/hf        # container-side cache dir (read-only mount in the unit)

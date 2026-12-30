@@ -132,7 +132,8 @@ default to empty. The default `LLM_MODEL` is `qwen4-35b-a3b`.
 | `RADIO_PASSWORD_FILE` | Unset | Read the app password from a file. |
 | `RADIO_PASSWORD` | Unset | Set the password directly. Takes precedence over the file. |
 | `RADIO_PUBLIC` | `1` | Serve `/radio/` without a login, even when the app has a password. Set to `0` to apply the same login to the player. |
-| `RADIO_TRUSTED_PROXIES` | `127.0.0.1,::1` | Comma-separated proxy IPs/CIDRs whose `X-Forwarded-For` is trusted for the login throttle and `Secure` cookie flag. Set this to your reverse proxy's address when it is on another host (e.g. its LAN address); the client is taken as the rightmost untrusted hop. |
+| `RADIO_TRUSTED_PROXIES` | empty | Comma-separated proxy IPs/CIDRs whose `X-Forwarded-For` is trusted for the login throttle and `Secure` cookie flag. Leave empty for direct/loopback use; set it to your reverse proxy's address when a proxy forwards client requests (the client is taken as the rightmost untrusted hop). |
+| `RADIO_ALLOWED_HOSTS` | empty | Extra public hostnames accepted in the `Host` header (comma-separated, e.g. `radio.example.org`). Loopback names and a specific `RADIO_HOST` are always allowed; wildcard binds are not. A reverse proxy should preserve the original `Host` header or list the host it forwards here. |
 | `RADIO_ALLOW_OPEN` | Unset | Refuses to bind a non-loopback address with no password unless this is set to `1`. |
 | `MAX_MUSIC_QUEUE` / `MAX_IMAGE_QUEUE` | `25` / `100` | Maximum active (queued + rendering) jobs per backend; extra submissions get HTTP 429. |
 | `MAX_CONCURRENT_REQUESTS` | `64` | Concurrent request handler cap (503 when saturated); request headers/body reads have 15 s deadlines. |
@@ -155,10 +156,15 @@ default to empty. The default `LLM_MODEL` is `qwen4-35b-a3b`.
   `X-Frame-Options: SAMEORIGIN`, while the public `/radio/` player is allowed to be
   cross-origin framed (`frame-ancestors *`) for embeds. Responses also carry nosniff,
   referrer, permissions, cross-domain-policy, CORP and HSTS headers.
-- Login throttling is per real client IP (rightmost untrusted `X-Forwarded-For` hop) with
-  atomic attempt reservation; the outbound artist-metadata fetches only follow HTTPS
-  redirects within their known API domains and restrict MusicBrainz URL relations to the
-  matching service domains.
+- Login throttling is per real client IP (rightmost untrusted `X-Forwarded-For` hop, only
+  when the peer is in `RADIO_TRUSTED_PROXIES`) with atomic attempt reservation; the outbound
+  artist-metadata fetches only follow HTTPS redirects within their known API domains and
+  restrict MusicBrainz URL relations to the matching service domains.
+- `Host` must name a loopback host, the concrete `RADIO_HOST`, or an entry in
+  `RADIO_ALLOWED_HOSTS` (DNS-rebinding guard); ambiguous HTTP body framing
+  (`Transfer-Encoding`/duplicate `Content-Length`) and bodies on GET/HEAD are refused, and
+  unread bodies force `Connection: close`. Unknown-token `POST /api/logout` is a cheap no-op
+  that only clears the cookie; the session store write is serialized and 0600.
 
 ## License
 

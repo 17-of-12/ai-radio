@@ -20,13 +20,19 @@ First tagged public snapshot.
 - **Roster/artist metadata**: case-insensitive attribution, merged artist sidecar (links,
   writeups, members), and the Add-a-band wizard with background progress, retry and duplicate
   handling.
-- **Hardening**: login throttle keyed on the rightmost untrusted forwarded hop, PBKDF2-bound
-  server-side sessions (7-day TTL, cap, logout, password-change invalidation), CSP with no
+- **Hardening**: Host allowlist and DNS-rebinding guard (`RADIO_ALLOWED_HOSTS`), login
+  throttle keyed on the rightmost untrusted forwarded hop with explicit
+  `RADIO_TRUSTED_PROXIES` opt-in and atomic attempts, PBKDF2-bound server-side sessions
+  (7-day TTL, cap, serialized saves, logout, password-change invalidation), CSP with no
   inline scripts or handlers, same-origin Origin/Referer checks and JSON Content-Type/object
-  enforcement on POST, typed/validated request fields, bounded concurrency with read deadlines,
-  queue caps, HTTPS redirect/domain allowlists for metadata fetches, data directory 0700 and
-  0600 state files, and no-store API responses. The public `/radio/` player remains embeddable
-  by iframes while the desk stays same-origin framed.
+  enforcement on POST, typed/validated request fields, ambiguous-framing rejection with
+  unread-body connection close, bounded concurrency with read deadlines, atomic queue caps
+  and cover gates, HTTPS redirect/domain allowlists for metadata fetches, data and library
+  archive directories 0700 with 0600 state/meta files, and no-store API responses. The public
+  `/radio/` player remains embeddable by iframes (listen-only, no desk controls) while the
+  desk stays same-origin framed; exported cover URLs are cache-busted on re-roll, deleting a
+  published cover re-exports, and player fetch error bodies are consumed so fresh installs
+  settle network requests cleanly.
 
 ### Compatibility and limits
 

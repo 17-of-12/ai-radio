@@ -236,16 +236,18 @@ def llm_check(base, model):
         model = ids[0] if ids else None
         if not model:
             raise Fail('no model id in /v1/models and LLM_MODEL is unset')
-    status, resp = http('POST', base + '/v1/chat/completions', {
+    body = {
         'model': model,
         'max_tokens': 16,
         'chat_template_kwargs': {'enable_thinking': False},
         'messages': [{'role': 'user', 'content': 'Reply with the single word ready.'}],
-    }, timeout=60)
-    if status == 400:
-        raise Fail('HTTP 400 — the server rejected the request body '
-                   '(some OpenAI-compatible servers reject chat_template_kwargs; '
-                   'drop the field in the server or use a request builder that omits it)')
+    }
+    status, resp = http('POST', base + '/v1/chat/completions', body, timeout=60)
+    if status == 400 and 'chat_template_kwargs' in body:
+        # same fallback as webapp/llm_compat.py: strict servers reject the
+        # field; retry once without it before declaring the backend broken
+        body.pop('chat_template_kwargs', None)
+        status, resp = http('POST', base + '/v1/chat/completions', body, timeout=60)
     if status != 200:
         raise Fail(f'POST /v1/chat/completions -> HTTP {status}')
     try:

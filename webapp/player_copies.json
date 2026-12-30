@@ -1,17 +1,10 @@
 {
   "copies": {
-    "17of12.tech/radio": {
-      "dir": "../17of12.com/radio",
-      "expected": {
-        "player-info.css": "1cccee881fc9a9dbd1003b105ab353ffe68e90ae8f84c113aad0f23c3c2bc711",
-        "player-info.js": "30238fccb837fcf3ecafdc651e4e30b84529fcdc97750e0713d739a56495b489"
-      }
-    },
     "ai-radio": {
       "dir": "webapp/radio",
       "expected": {
-        "player-info.css": "a67d8ed225d402ffd066646dde9b92795dfdc4cc83d0f9db5bf7d6d52054cedf",
-        "player-info.js": "2b4181ba1a5630fd50a8d0e8ce85944fcb6398f2c4431691cd9133552125961e"
+        "player-info.css": "6e42cc0d74fe2cd25edc373acbc87cf6352c74d719b7533fec4b008e86d5d6bd",
+        "player-info.js": "ec011a8e8961765be3d224e11d6f60eb357fba44a33212879fad1b187b07b487"
       }
     }
   }

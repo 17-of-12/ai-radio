@@ -1,7 +1,7 @@
 # Working on ai-radio
 
 Start with the [walkthrough](README.md). Use [BACKENDS.md](BACKENDS.md) for the model
-APIs and [TODO.md](TODO.md) for open work.
+APIs and [CHANGELOG.md](CHANGELOG.md) / [SECURITY.md](SECURITY.md) for release and hardening notes.
 
 ## Helping someone run the app
 
@@ -105,10 +105,11 @@ python3 webapp/tests/run_all.py
 Stdlib-only, no GPU, no external network: it starts a throwaway desk server
 on 127.0.0.1 pointed at the stub backends (`backends/stubs/serve.py`), with
 every writable dir under a /tmp scratch dir that it deletes afterwards. The
-python3 contract suite covers auth, the catalog, the fusion draft, a 15-second
-render round-trip, radio publish, the exporter and HEAD handling; the node
-half runs the player harness (`webapp/radio/test-player-info.js`). Both must
-pass; any failure exits non-zero.
+python3 suites cover the contract tests (auth, catalog, fusion draft, render
+round-trip, radio publish/export, headers/Host/framing/CSRF), unit checks,
+cover isolation and job-store recovery; the node half runs the player harness
+(`webapp/radio/test-player-info.js`) and the reorder validator. All suites
+must pass; any failure exits non-zero.
 
 ## Check the requested services
 

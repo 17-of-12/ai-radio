@@ -51,3 +51,10 @@ export LLM_MODEL=qwen4-35b-a3b
 ```sh
 python3 backends/check.py            # one real chat completion through the contract
 ```
+## Exposing the chat backend
+
+Radiance does not implement authentication. The reference config binds
+`127.0.0.1`; if you need to reach it from another machine (like `LLM_API` on a
+separate desk host), put it behind an authenticating reverse proxy or restrict
+the port with a host firewall rule. Never expose the raw port to an untrusted
+network.

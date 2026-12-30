@@ -681,8 +681,21 @@ function _wireAudioEl(doc, audio, audioReadyState) {
   return audioEl;
 }
 
+function makeInfoFetch({ failFetch, infoStatus, jsonInfo }, onCancel) {
+  return async (url) => {
+    if (failFetch) throw new Error('offline');
+    if (url !== './radio-info.json') throw new Error('unexpected fetch ' + url);
+    if (infoStatus) {
+      return { ok: false, status: infoStatus,
+               body: { cancel() { onCancel(); return Promise.resolve(); } },
+               text: async () => '' };
+    }
+    return { ok: true, json: async () => jsonInfo };
+  };
+}
+
 function freshEnv({ search = '', playlist, jsonInfo, failFetch = false, radioDesk = false, buildRows = true,
-                    embedded = false, parent = null, sessionStorage = null, raf = false,
+                    embedded = false, parent = null, sessionStorage = null, raf = false, infoStatus = null,
                     innerHeight = 0, getComputedStyle = null, audio = false, audioReadyState = 1,
                     inline = false } = {}) {
   delete require.cache[MODULE];
@@ -742,11 +755,8 @@ function freshEnv({ search = '', playlist, jsonInfo, failFetch = false, radioDes
   global.document = doc;
   global.location = location;
   global.MutationObserver = MutationObserver;
-  global.fetch = async (url) => {
-    if (failFetch) throw new Error('offline');
-    if (url !== './radio-info.json') throw new Error('unexpected fetch ' + url);
-    return { ok: true, json: async () => jsonInfo };
-  };
+  let infoCancelled = 0;
+  global.fetch = makeInfoFetch({ failFetch, infoStatus, jsonInfo }, () => { infoCancelled += 1; });
   require(MODULE);
   return {
     doc, rowsEl, window, obs: () => obs, parent,
@@ -754,6 +764,7 @@ function freshEnv({ search = '', playlist, jsonInfo, failFetch = false, radioDes
     fireAudio: (t) => { if (audioEl) audioEl.dispatch(t); },
     setElementAtPoint: (node) => doc._setElementAtPoint(node),
     sessionStorage: global.sessionStorage || null,
+    infoCancelled: () => infoCancelled,
     flushRaf: () => {
       const batch = rafQueue.splice(0, rafQueue.length);
       batch.forEach((fn) => fn());
@@ -1030,6 +1041,16 @@ function decoratedRows(rowsEl) {
     check('no buttons when JSON fetch fails', decoratedRows(env.rowsEl).length === 0);
     check('no dialog, no throw (module bailed silently)',
       !env.doc.body.querySelector('#track-info'));
+  }
+
+  /* ---- H2. radio-info 404 error body is cancelled (no pending fetch) ---- */
+  console.log('\nH2. radio-info error body handling');
+  {
+    const env = freshEnv({ playlist, jsonInfo: null, infoStatus: 404 });
+    await sleep(30);
+    check('radio-info 404 response body cancelled/consumed', env.infoCancelled() === 1,
+      'cancelled=' + env.infoCancelled());
+    check('404 player still wires rows observer / no buttons', decoratedRows(env.rowsEl).length === 0);
   }
 
   /* ---- I. RADIO_DESK link ---- */

@@ -19,7 +19,7 @@ ok / not_found / error counts, not-found names, ambiguous matches.
 
 Usage:
   python3 webapp/backfill_links.py [--catalog DIR] [--retry-missing] [--only NAME ...]
-Restart the desk service afterwards (CATALOG is loaded once at import).
+The desk refreshes sidecar metadata on catalog reads; restarting is not required (stop it before running a batch if you want no concurrent writers).
 """
 import argparse
 import os
@@ -164,7 +164,7 @@ def main():
             print(f'  - {n}  (score={sc}, disambig={dis!r})')
     else:
         print('no ambiguous matches')
-    print('note: restart the desk service to pick up the sidecar (CATALOG loads at import)')
+    print('note: the desk refreshes sidecar metadata on catalog reads (no restart needed)')
 
 
 if __name__ == '__main__':
