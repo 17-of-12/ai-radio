@@ -759,6 +759,25 @@ function freshEnv({ search = '', playlist, jsonInfo, failFetch = false, radioDes
   };
 }
 
+/* Minimal .current/.copy/#song scaffold + FUSION_PLAYER stub for section P. */
+function wireInfluenceEnv(env, playlist, index = 0) {
+  const cur = el('div'); cur.className = 'current';
+  const copy = el('div'); copy.className = 'copy';
+  const song = el('strong'); song.setAttribute('id', 'song'); song.textContent = '';
+  const byline = el('span'); byline.setAttribute('id', 'byline');
+  copy.appendChild(song); copy.appendChild(byline); cur.appendChild(copy);
+  env.doc.body.appendChild(cur);
+  let idx = index;
+  const setIndex = (i) => { idx = i; };
+  env.window.FUSION_PLAYER = {
+    current() {
+      const e = (playlist || [])[idx];
+      return e ? { index: idx, src: e.src, title: e.title, artist: e.artist } : null;
+    },
+  };
+  return { cur, copy, song, byline, setIndex };
+}
+
 function decoratedRows(rowsEl) {
   return rowsEl.querySelectorAll('.row').filter(
     (r) => r.querySelector('.info-btn') && r.querySelector('.dl-btn'));
@@ -854,12 +873,12 @@ function decoratedRows(rowsEl) {
       }
       if (dl && dl.getAttribute('aria-label') !== 'Download MP3') okAria = false;
       const ib = row.querySelector('.info-btn');
-      if (ib && ib.getAttribute('aria-label') !== 'Track info') okAria = false;
+      if (ib && ib.getAttribute('aria-label') !== 'Musical influences and lyrics') okAria = false;
     }
     check('buttons appended after button.track, in order info→dl', okOrder);
     check('dl href === entry.src on all rows', okHref);
     check('download filename "Title — A × B.mp3" on all rows', okDl);
-    check('aria-labels set (Track info / Download MP3)', okAria);
+    check('aria-labels set (Musical influences / Download MP3)', okAria);
     if (!page.real) {
       const firstDl = rows[0].querySelector('.dl-btn').getAttribute('download');
       check('download name sample looks right',
@@ -1014,15 +1033,21 @@ function decoratedRows(rowsEl) {
   /* ---- I. RADIO_DESK link ---- */
   console.log('\nI. RADIO_DESK "open in fusion desk" link');
   {
-    const env = freshEnv({ playlist, jsonInfo: infoDoc, radioDesk: true });
+    const top = freshEnv({ playlist, jsonInfo: infoDoc, radioDesk: true });
     await sleep(30);
-    env.rowsEl.querySelectorAll('.row')[0].querySelector('.info-btn').dispatch('click', {});
-    const html = env.doc.body.querySelector('#track-info').innerHTML;
-    const jobId = infoDoc.tracks[0].job_id;
-    check('desk link present when RADIO_DESK set',
-      html.includes('Open in fusion desk') && html.includes('/?job=' + encodeURIComponent(jobId)), jobId);
+    top.rowsEl.querySelectorAll('.row')[0].querySelector('.info-btn').dispatch('click', {});
+    const topHtml = top.doc.body.querySelector('#track-info').innerHTML;
+    check('RADIO_DESK top-level (public/static copy) → no desk link',
+      !topHtml.includes('Open in fusion desk'));
     check('RADIO_DESK but not embedded → still no manage-mode slot',
-      !env.doc.body.querySelector('#desk-add'));
+      !top.doc.body.querySelector('#desk-add'));
+    const emb = freshEnv({ playlist, jsonInfo: infoDoc, radioDesk: true, embedded: true });
+    await sleep(30);
+    emb.rowsEl.querySelectorAll('.row')[0].querySelector('.info-btn').dispatch('click', {});
+    const html = emb.doc.body.querySelector('#track-info').innerHTML;
+    const jobId = infoDoc.tracks[0].job_id;
+    check('desk link present when framed desk embed has RADIO_DESK',
+      html.includes('Open in fusion desk') && html.includes('/?job=' + encodeURIComponent(jobId)), jobId);
   }
 
   /* ---- J. manage mode: embedded in the desk's Radio tab iframe ---- */
@@ -1218,8 +1243,9 @@ function decoratedRows(rowsEl) {
     rows.forEach((row, i) => {
       const g = row.querySelector('.drag-btn');
       const shape = row.children.map((c) => c.className).join(',');
-      if (!g || shape !== 'track,drag-btn,info-btn,dl-btn,rm-btn'
-          || g.getAttribute('draggable') !== 'true' || g.getAttribute('type') !== 'button'
+      if (!g || shape !== 'track,drag-btn,info-btn,dl-btn,rm-btn,move-ctl'
+          || g.getAttribute('draggable') !== 'true'
+          || g.getAttribute('role') !== 'button' || g.getAttribute('tabindex') !== '0'
           || g.getAttribute('aria-label') !== 'Drag to reorder') {
         okGrip = false;
         console.log(`    row ${i} shape=${shape} draggable=${g && g.getAttribute('draggable')}`);
@@ -1228,7 +1254,7 @@ function decoratedRows(rowsEl) {
         okJob = false; console.log(`    row ${i} jobId=${row.dataset.jobId} want ${orderIds[i]}`);
       }
     });
-    check(`all ${n} rows carry a draggable .drag-btn at position 2 (track,grip,info,dl,rm)`, okGrip);
+    check(`all ${n} rows carry a draggable span.drag-btn role=button at position 2 (track,grip,info,dl,rm,move)`, okGrip);
     check('row.dataset.jobId === that row\u2019s job_id (via norm(src))', okJob);
     check('grip holds a 6-dot SVG',
       rows[0].querySelector('.drag-btn').innerHTML.includes('ti-grip')
@@ -1346,27 +1372,60 @@ function decoratedRows(rowsEl) {
       !grows.some((r) => r.classList.contains('dragging') || r.classList.contains('drop-after')
         || r.classList.contains('drop-before')));
 
-    /* -- keyboard: ArrowDown / ArrowUp on a grip -- */
+    /* -- keyboard: ArrowDown / ArrowUp bursts coalesce into one reorder -- */
     const e = mkEnv();
     await sleep(30);
     const erows = e.env.rowsEl.querySelectorAll('.row');
-    e.env.rowsEl.dispatch('keydown', { target: erows[2].querySelector('.drag-btn'), key: 'ArrowDown' });
-    const down = orderIds.slice();
-    [down[2], down[3]] = [down[3], down[2]];   // row 2 moved one step down
-    check('ArrowDown moves the row down one and posts the new order',
-      idOrder(e.env.rowsEl).join('\u0001') === down.join('\u0001')
-      && reorders(e.posted).length === 1 && reorders(e.posted)[0].ids.join('\u0001') === down.join('\u0001'),
-      idOrder(e.env.rowsEl).join(',') + ' ' + JSON.stringify(e.posted));
+    const grip2 = erows[2].querySelector('.drag-btn');
+    e.env.rowsEl.dispatch('keydown', { target: grip2, key: 'ArrowDown' });
+    e.env.rowsEl.dispatch('keydown', { target: grip2, key: 'ArrowDown' });
+    check('rapid ArrowDown burst moves the DOM immediately but posts nothing yet',
+      idOrder(e.env.rowsEl)[4] === orderIds[2] && reorders(e.posted).length === 0,
+      idOrder(e.env.rowsEl).join(','));
+    await sleep(320);
+    const burst = orderIds.slice();
+    burst.splice(2, 1); burst.splice(4, 0, orderIds[2]);   // row 2 moved two steps down
+    check('ArrowDown burst coalesces into one reorder with the final order',
+      idOrder(e.env.rowsEl).join('\u0001') === burst.join('\u0001')
+      && reorders(e.posted).length === 1 && reorders(e.posted)[0].ids.join('\u0001') === burst.join('\u0001'),
+      JSON.stringify(e.posted));
     e.env.rowsEl.dispatch('keydown', { target: e.env.rowsEl.querySelector('.row').querySelector('.drag-btn'), key: 'ArrowUp' });
+    await sleep(320);
     check('ArrowUp on the first row is a no-op (posts nothing)',
-      reorders(e.posted).length === 1 && idOrder(e.env.rowsEl).join('\u0001') === down.join('\u0001'));
+      reorders(e.posted).length === 1 && idOrder(e.env.rowsEl).join('\u0001') === burst.join('\u0001'));
     e.env.rowsEl.dispatch('keydown', { target: e.env.rowsEl.querySelectorAll('.row')[1].querySelector('.drag-btn'), key: 'ArrowUp' });
-    const back = down.slice();
-    [back[0], back[1]] = [back[1], back[0]];   // the new first row moved back up
-    check('ArrowUp moves the row back up and posts again',
+    await sleep(320);
+    const back = burst.slice();
+    [back[0], back[1]] = [back[1], back[0]];
+    check('ArrowUp on a grip posts its coalesced reorder after the delay',
       reorders(e.posted).length === 2
       && reorders(e.posted)[1].ids.join('\u0001') === back.join('\u0001'),
       JSON.stringify(e.posted));
+    /* pressing arrow then focusing away flushes immediately */
+    const eFlush = mkEnv();
+    await sleep(30);
+    const fgrip = eFlush.env.rowsEl.querySelectorAll('.row')[1].querySelector('.drag-btn');
+    eFlush.env.rowsEl.dispatch('keydown', { target: fgrip, key: 'ArrowUp' });
+    eFlush.env.rowsEl.dispatch('focusout', {});
+    check('focusout flushes a pending keyboard reorder immediately',
+      reorders(eFlush.posted).length === 1, JSON.stringify(eFlush.posted));
+    /* touch fallback: explicit up/down buttons use the same reorder path */
+    const t = mkEnv();
+    await sleep(30);
+    const trows = t.env.rowsEl.querySelectorAll('.row');
+    const tctl = trows[0].querySelector('.move-ctl');
+    check('each manage row has move up/down buttons',
+      !!tctl && tctl.querySelectorAll('.move-btn').length === 2);
+    t.env.rowsEl.dispatch('click', { target: trows[0].querySelector('.move-down'), preventDefault() {} });
+    const td = orderIds.slice(); [td[0], td[1]] = [td[1], td[0]];
+    check('touch move-down button reorders immediately via one message',
+      idOrder(t.env.rowsEl).join('\u0001') === td.join('\u0001')
+      && reorders(t.posted).length === 1 && reorders(t.posted)[0].ids.join('\u0001') === td.join('\u0001'),
+      JSON.stringify(t.posted));
+    t.env.rowsEl.dispatch('click', { target: t.env.rowsEl.querySelector('.row').querySelector('.move-up'), preventDefault() {} });
+    await sleep(20);
+    check('move-up on the first row is a no-op (no extra message)',
+      reorders(t.posted).length === 1);
 
     /* -- no handles outside manage mode -- */
     const plain = freshEnv({ playlist, jsonInfo: infoDoc });  // top-level, no RADIO_DESK
@@ -1672,6 +1731,201 @@ function decoratedRows(rowsEl) {
     check('summary: 3 entries without duration → "3 tracks" (no runtime)',
       summary(s3) && summary(s3).textContent === '3 tracks',
       summary(s3) && summary(s3).textContent);
+  }
+
+  /* ---- P. influences pill in the now-playing bar ---- */
+  console.log('\nP. influences pill');
+  {
+    const plP = [
+      { title: 'Alpha Track', artist: 'A × B', src: './tracks/p1.mp3', duration: 10 },
+      { title: 'Beta Track', artist: 'C × D', src: './tracks/p2.mp3', duration: 12 },
+    ];
+    const infoP = { tracks: [
+      { src: 'tracks/p1.mp3', job_id: 'jobalpha', title: 'Alpha Track', duration_sec: 10,
+        seed: 1, steps: 4, lyrics: 'alpha line',
+        artists: [{ name: 'A', role: 'a', style: 'Alpha style', about: 'Alpha about',
+                    links: { homepage: 'https://a.example/' }, members: [] }] },
+      { src: 'tracks/p2.mp3', job_id: 'jobbета', title: 'Beta Track', duration_sec: 12,
+        seed: 2, steps: 4, lyrics: 'beta line',
+        artists: [{ name: 'C', role: 'a', style: 'Beta style', about: 'Beta about',
+                    links: { homepage: 'https://c.example/' }, members: [] }] },
+    ] };
+    /* 1. hidden until radio-info loads, then visible for the current track */
+    const e1 = freshEnv({ playlist: plP, jsonInfo: infoP, audio: true });
+    wireInfluenceEnv(e1, plP, 0);
+    await sleep(30);
+    const b1 = e1.doc.body.querySelector('#influences-btn');
+    check('influences pill created with expected label',
+      !!b1 && b1.textContent === 'Influences & lyrics');
+    check('influences pill visible for a known current track', !!b1 && b1.hidden === false);
+    /* 2. click opens the attribution dialog for the current track */
+    b1.dispatch('click', { stopPropagation() {} });
+    const d1 = e1.doc.body.querySelector('#track-info');
+    check('influences click opens track dialog with attribution + lyrics',
+      !!d1 && d1.open === true && d1.innerHTML.includes('Alpha style')
+      && d1.innerHTML.includes('Alpha about') && d1.innerHTML.includes('alpha line'));
+    /* 3. track change + loadstart re-syncs; index/src disagreement rescans by src */
+    e1.window.FUSION_PLAYER.current = () => ({
+      index: 0, src: plP[1].src, title: 'Beta Track', artist: 'C × D' });
+    e1.fireAudio('loadstart');
+    check('mismatched current index rescans playlist by src (never reuses old entry)',
+      !!b1 && b1.hidden === false);
+    b1.dispatch('click', { stopPropagation() {} });
+    const d2 = e1.doc.body.querySelector('#track-info');
+    check('dialog after src-rescan shows the playing track, not the old entry',
+      !!d2 && d2.innerHTML.includes('Beta style') && !d2.innerHTML.includes('Alpha style'));
+    /* 4. unknown current track hides the pill */
+    e1.window.FUSION_PLAYER.current = () => null;
+    e1.fireAudio('loadstart');
+    check('influences pill hides when current() is null', !!b1 && b1.hidden === true);
+    /* 5. ?local mode never shows the pill */
+    const e2 = freshEnv({ playlist: plP, jsonInfo: infoP, audio: true, search: '?local' });
+    wireInfluenceEnv(e2, plP, 0);
+    await sleep(30);
+    const b2 = e2.doc.body.querySelector('#influences-btn');
+    check('influences pill hidden in ?local mode', !!b2 && b2.hidden === true);
+    /* 6. missing FUSION_PLAYER.current does not throw and stays hidden */
+    const e3 = freshEnv({ playlist: plP, jsonInfo: infoP, audio: true });
+    wireInfluenceEnv(e3, plP, 0);
+    delete e3.window.FUSION_PLAYER;
+    await sleep(30);
+    const b3 = e3.doc.body.querySelector('#influences-btn');
+    check('influences pill hidden without FUSION_PLAYER (no throw)', !!b3 && b3.hidden === true);
+    /* 7. radio-info fetch failure still wires the rows observer; a later
+       playlist change triggers a refetch and decoration without a reload */
+    const e4 = freshEnv({ playlist: plP.slice(0, 1), jsonInfo: infoP, audio: true,
+      failFetch: true, buildRows: false });
+    await sleep(30);
+    check('failed radio-info fetch still wires the rows observer',
+      e4.obs() && typeof e4.obs().cb === 'function');
+    global.fetch = async (url) => ({ ok: true, json: async () => infoP });
+    e4.rowsEl.appendChild(makeRow('./assets/covers/x.png'));
+    const o4 = e4.obs();
+    o4.cb([], o4);
+    await sleep(40);
+    check('later rows change refetches radio-info and decorates rows',
+      decoratedRows(e4.rowsEl).length === 1,
+      String(decoratedRows(e4.rowsEl).length));
+  }
+
+  /* ---- Q. radio player memory (radio_player_state) ---- */
+  console.log('\nQ. radio player state memory');
+  {
+    const plQ = [
+      { title: 'One', artist: 'A', src: './tracks/q1.mp3', duration: 100 },
+      { title: 'Two', artist: 'B', src: './tracks/q2.mp3', duration: 200 },
+    ];
+    const infoQ = { tracks: [] };
+    const mkMem = (initial, opts) => {
+      const data = Object.assign({}, initial && initial.raw ? {} : {});
+      if (initial && initial.raw !== undefined) {
+        global.localStorage = {
+          getItem: () => initial.raw,
+          setItem: () => {},
+          removeItem: () => {},
+        };
+      } else if (initial !== null) {
+        const store = initial ? { radio_player_state: JSON.stringify(initial) } : {};
+        global.localStorage = {
+          getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+          setItem: (k, v) => { store[k] = String(v); },
+          removeItem: (k) => { delete store[k]; },
+        };
+      } else {
+        delete global.localStorage;
+      }
+      const env = freshEnv({ playlist: plQ, jsonInfo: infoQ, audio: true, ...(opts || {}) });
+      const vol = el('input'); vol.setAttribute('id', 'volume');
+      vol.value = '0.75';
+      const mute = el('button'); mute.setAttribute('id', 'mute');
+      mute.setAttribute('aria-label', 'Mute');
+      let muted = false;
+      mute.click = () => {
+        if (Number(vol.value) === 0) { vol.value = '0.75'; muted = false; }
+        else muted = !muted;
+        mute.setAttribute('aria-label', muted ? 'Unmute' : 'Mute');
+        mute.dispatch('click');
+      };
+      vol.oninput = () => {
+        if (Number(vol.value) === 0) mute.setAttribute('aria-label', 'Unmute');
+        else if (!muted) mute.setAttribute('aria-label', 'Mute');
+      };
+      env.doc.body.appendChild(vol);
+      env.doc.body.appendChild(mute);
+      env.window.FUSION_PLAYER = { selected: null, select(i) { this.selected = i; } };
+      return { env, vol, mute };
+    };
+    const savedState = (m) => JSON.parse(global.localStorage.getItem('radio_player_state') || '{}');
+
+    /* 1. volume/mute/last track/per-track position restore, paused */
+    const a = mkMem({
+      volume: 0.4, muted: true, lastSrc: 'tracks/q2.mp3',
+      positions: { 'tracks/q2.mp3': 42 },
+    });
+    await sleep(30);
+    check('saved volume restored to the slider',
+      a.vol.value === '0.4', a.vol.value);
+    check('saved mute applied after volume (label Unmute)', a.mute.getAttribute('aria-label') === 'Unmute');
+    check('saved last track selected without autoplay',
+      a.env.window.FUSION_PLAYER.selected === 1
+      && a.env.audio && a.env.audio.playCalls === 0,
+      JSON.stringify({ sel: a.env.window.FUSION_PLAYER.selected, plays: a.env.audio && a.env.audio.playCalls }));
+    /* absolute src normalized to a stable playlist key; metadata seeks paused */
+    a.env.audio.setAttribute('src', 'https://radio.example/tracks/q2.mp3');
+    a.env.audio.duration = 200; a.env.audio.currentTime = 0;
+    a.env.fireAudio('loadstart');
+    check('loadstart stores a playlist-relative src key (absolute URL normalized)',
+      savedState().lastSrc === 'tracks/q2.mp3', JSON.stringify(savedState()));
+    a.env.fireAudio('loadedmetadata');
+    check('saved track position restored on loadedmetadata', a.env.audio.currentTime === 42,
+      String(a.env.audio.currentTime));
+    check('radio memory uses its own key (never radio_playback)',
+      global.localStorage.getItem('radio_player_state') !== null
+      && global.localStorage.getItem('radio_playback') === null);
+
+    /* 2. saved {volume: 0, muted: true} must not reset to 0.75/unmute */
+    const b = mkMem({ volume: 0, muted: true });
+    await sleep(30);
+    check('saved volume 0 + muted stays volume 0 and muted',
+      b.vol.value === '0' && b.mute.getAttribute('aria-label') === 'Unmute',
+      JSON.stringify({ v: b.vol.value, l: b.mute.getAttribute('aria-label') }));
+
+    /* 3. muted mid-volume works */
+    const c = mkMem({ volume: 0.5, muted: true });
+    await sleep(30);
+    check('saved volume 0.5 + muted keeps volume and mutes',
+      c.vol.value === '0.5' && c.mute.getAttribute('aria-label') === 'Unmute',
+      JSON.stringify({ v: c.vol.value, l: c.mute.getAttribute('aria-label') }));
+
+    /* 4. unknown lastSrc is ignored silently */
+    const d = mkMem({ volume: 0.6, lastSrc: 'tracks/missing.mp3' });
+    await sleep(30);
+    check('unknown lastSrc does not select or throw',
+      d.env.window.FUSION_PLAYER.selected === null && d.vol.value === '0.6');
+
+    /* 5. corrupt storage falls back silently */
+    const e = mkMem({ raw: '{not json' });
+    await sleep(30);
+    check('corrupt radio_player_state falls back silently', e.vol.value === '0.75');
+
+    /* 6. positions map is capped at 40 and prunes oldest */
+    const seed = {};
+    for (let i = 0; i < 45; i++) seed['tracks/old' + i + '.mp3'] = i + 1;
+    const f = mkMem({ positions: seed });
+    await sleep(30);
+    f.env.audio.setAttribute('src', './tracks/new.mp3');
+    f.env.audio.currentTime = 7;
+    f.env.fireAudio('timeupdate');
+    const posKeys = Object.keys(savedState().positions || {});
+    check('positions map caps at 40 entries',
+      posKeys.length === 40 && posKeys.includes('tracks/new.mp3'),
+      `len=${posKeys.length}`);
+
+    /* 7. without localStorage the code stays silent */
+    const g = mkMem(null);
+    await sleep(30);
+    check('no localStorage: player memory does not throw', g.vol.value === '0.75');
+    delete global.localStorage;
   }
 
   /* ---- O. span guard: freshEnv + its extracted helper stay <= 80 lines

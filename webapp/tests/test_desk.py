@@ -73,7 +73,7 @@ FAKE_MP3 = b'\xff\xfb\x90\x00' + b'\x01' * 300  # frame header + filler bytes
 COOKIE = None
 
 
-def request(method, path, body=None, cookie=None):
+def request(method, path, body=None, cookie=None, headers=None):
     """One HTTP round-trip. Returns (status, headers, body_bytes).
 
     4xx/5xx come back as values, not exceptions — the contract assertions
@@ -86,6 +86,8 @@ def request(method, path, body=None, cookie=None):
         req.add_header('Content-Type', 'application/json')
     if cookie:
         req.add_header('Cookie', cookie)
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
     try:
         with urllib.request.urlopen(req, data=data, timeout=60) as r:
             return r.status, dict(r.headers), r.read()
@@ -117,6 +119,26 @@ class DeskTests(unittest.TestCase):
         st, _, body = request('GET', '/api/me', cookie=COOKIE)
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(body), {'authed': True, 'password_set': True})
+        # logout revokes a session server-side and clears the cookie
+        st, hd, _ = request('POST', '/api/login', {'password': PASSWORD})
+        self.assertEqual(st, 200)
+        sc = hd.get('Set-Cookie', '')
+        self.assertIn('HttpOnly', sc)
+        self.assertIn('SameSite=Lax', sc)
+        c2 = sc.split(';', 1)[0]
+        st, _, body = request('GET', '/api/me', cookie=c2)
+        self.assertTrue(json.loads(body)['authed'])
+        st, hd, _ = request('POST', '/api/logout', {}, cookie=c2)
+        self.assertEqual(st, 200)
+        self.assertIn('Max-Age=0', hd.get('Set-Cookie', ''))
+        st, _, body = request('GET', '/api/me', cookie=c2)
+        self.assertFalse(json.loads(body)['authed'])
+        st, _, body = request('GET', '/api/me', cookie=COOKIE)
+        self.assertTrue(json.loads(body)['authed'])
+        # malformed login values are rejected cleanly (no compare_digest TypeError)
+        for bad in (123, None, '\u00e9'):
+            st, _, body = request('POST', '/api/login', {'password': bad})
+            self.assertEqual(st, 401, f'bad password {bad!r} should be 401, got {st}')
 
     def test_02_catalog(self):
         st, _, body = request('GET', '/api/catalog', cookie=COOKIE)
@@ -270,6 +292,9 @@ class DeskTests(unittest.TestCase):
             self.assertEqual(t['job_id'], [jid1, jid2][i])
             for priv in ('label', 'prompt', 'cover_prompt_used'):
                 self.assertNotIn(priv, t, f'private job field {priv!r} leaked into radio-info.json')
+            # public player metadata is intentional (captions/lyrics are published)
+            self.assertIn('caption', t)
+            self.assertIn('lyrics', t)
         self.assertEqual(doc['tracks'][0]['artists'][0]['name'], 'The Stupendium')
         self.assertEqual(doc['tracks'][0]['artists'][1]['name'], 'The Cog is Dead')
 
@@ -375,14 +400,41 @@ class DeskTests(unittest.TestCase):
     def test_10_desk_page_assets(self):
         # every local asset the desk page (and the inline player scripts
         # behind it) reference must resolve unauthenticated
-        assets = ['/style.css', '/app.js', '/radio-inline.css',
+        assets = ['/style.css', '/app.js', '/bootstrap.js', '/radio-validate.js', '/radio-inline.css',
                   '/radio/playlist.js', '/radio/assets/radio.js',
-                  '/radio/player-info.js?v=8', '/radio/assets/style.css',
-                  '/radio/assets/geist.woff2', '/radio/assets/reactor.jpg']
+                  '/radio/player-info.js?v=11', '/radio/assets/style.css',
+                  '/radio/assets/geist.woff2', '/radio/assets/reactor.jpg',
+                  '/radio/manifest.webmanifest',
+                  '/radio/assets/icon-192.png', '/radio/assets/icon-512.png',
+                  '/radio/assets/icon-maskable-512.png',
+                  '/radio/assets/apple-touch-icon.png',
+                  '/radio/assets/embed.js']
         for path in assets:
             st, _, body = request('GET', path)
             self.assertEqual(st, 200, f'desk asset {path} returned HTTP {st}')
             self.assertTrue(body, f'desk asset {path} is empty')
+        # installable PWA manifest: valid JSON, relative scope/start_url so the
+        # player works under any host path, icons listed and served; and no
+        # service worker (no offline cache / versioning to maintain).
+        st, hd, body = request('GET', '/radio/manifest.webmanifest')
+        self.assertEqual(st, 200)
+        self.assertTrue(hd.get('Content-Type', '').startswith('application/manifest+json'),
+                        f'manifest Content-Type: {hd.get("Content-Type")!r}')
+        man = json.loads(body)
+        self.assertEqual(man.get('display'), 'standalone')
+        self.assertEqual(man.get('start_url'), './')
+        self.assertEqual(man.get('scope'), './')
+        for icon in man.get('icons', []):
+            isrc = icon['src'][2:] if icon['src'].startswith('./') else icon['src']
+            ist, _, ibody = request('GET', '/radio/' + isrc)
+            self.assertEqual(ist, 200, f'manifest icon {icon["src"]} returned HTTP {ist}')
+            self.assertTrue(ibody, f'manifest icon {icon["src"]} is empty')
+        # make sure the PWA stays cache-free (no service worker registration)
+        with open(os.path.join(REPO, 'webapp', 'radio', 'index.html')) as f:
+            radio_html = f.read()
+        self.assertIn('rel="manifest"', radio_html)
+        self.assertNotIn('serviceWorker', radio_html)
+        self.assertFalse(os.path.exists(os.path.join(REPO, 'webapp', 'radio', 'sw.js')))
 
     def test_11_css_freshness(self):
         # static/radio-inline.css must match the current player CSS sources
@@ -422,6 +474,166 @@ class DeskTests(unittest.TestCase):
         self.assertEqual(parsed['artist'], first)
         st, _, body = request('GET', '/api/artists/add/status', cookie=COOKIE)
         self.assertEqual(st, 404, 'a rejected duplicate add must not start a job')
+
+
+    def test_13_security_headers_and_csp(self):
+        for path in ('/', '/radio/', '/api/me', '/robots.txt'):
+            st, hd, body = request('GET', path)
+            self.assertEqual(st, 200, f'{path}: HTTP {st}')
+            self.assertEqual(hd.get('X-Content-Type-Options'), 'nosniff', path)
+            self.assertEqual(hd.get('X-Frame-Options'), 'SAMEORIGIN', path)
+            self.assertEqual(hd.get('Referrer-Policy'), 'same-origin', path)
+            csp = hd.get('Content-Security-Policy', '')
+            self.assertIn("script-src 'self'", csp, path)
+            self.assertIn("object-src 'none'", csp, path)
+            self.assertIn('frame-ancestors', csp, path)
+            srv = hd.get('Server', '')
+            self.assertNotIn('Python', srv, f'Server header leaks Python: {srv!r}')
+        # the HTML has no inline script bodies or inline event handlers
+        for rel in ('webapp/static/index.html', 'webapp/radio/index.html'):
+            with open(os.path.join(REPO, rel), encoding='utf-8') as f:
+                html = f.read()
+            self.assertNotRegex(html, r'<script(?![^>]*\bsrc=)[^>]*>\s*\S',
+                                f'{rel} has an inline script body')
+            self.assertNotRegex(html, r'\son[a-z]+\s*=',
+                                f'{rel} has an inline event handler')
+            self.assertNotIn('<style', html, f'{rel} has an inline style block')
+        # test harness is not published under /radio/
+        st, _, _ = request('GET', '/radio/test-player-info.js')
+        self.assertEqual(st, 404, 'test harness must not be served publicly')
+
+    def test_14_publish_explicit_idempotent(self):
+        self.assertIsNotNone(self.JID, 'test_04 did not render a job')
+        st, _, body = request('POST', '/api/radio/publish',
+                              {'id': self.JID, 'action': 'add'}, cookie=COOKIE)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body)['ids'], [self.JID])
+        self.assertTrue(json.loads(body)['changed'])
+        # repeating add is a no-op (safe to retry)
+        st, _, body = request('POST', '/api/radio/publish',
+                              {'id': self.JID, 'action': 'add'}, cookie=COOKIE)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body)['ids'], [self.JID])
+        self.assertFalse(json.loads(body)['changed'])
+        # explicit remove is idempotent too
+        st, _, body = request('POST', '/api/radio/publish',
+                              {'id': self.JID, 'action': 'remove'}, cookie=COOKIE)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body)['ids'], [])
+        self.assertTrue(json.loads(body)['changed'])
+        st, _, body = request('POST', '/api/radio/publish',
+                              {'id': self.JID, 'action': 'remove'}, cookie=COOKIE)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body)['ids'], [])
+        self.assertFalse(json.loads(body)['changed'])
+        st, _, _ = request('POST', '/api/radio/publish',
+                           {'id': self.JID, 'action': 'explode'}, cookie=COOKIE)
+        self.assertEqual(st, 400)
+
+    def test_15_jobs_meta_and_client_notice(self):
+        st, _, body = request('GET', '/api/jobs', cookie=COOKIE)
+        self.assertEqual(st, 200)
+        self.assertIsInstance(json.loads(body), list, 'default /api/jobs stays a list')
+        st, _, body = request('GET', '/api/jobs?meta=1', cookie=COOKIE)
+        self.assertEqual(st, 200)
+        doc = json.loads(body)
+        self.assertIsInstance(doc.get('jobs'), list)
+        self.assertIsInstance(doc.get('total'), int)
+        self.assertIsInstance(doc.get('hidden'), int)
+        self.assertEqual(doc['hidden'], max(0, doc['total'] - 200))
+        if doc['total'] <= 200:
+            self.assertEqual(doc['hidden'], 0)
+        self.assertLessEqual(len(doc['jobs']), 200)
+
+    def test_16_artist_lookup_case_insensitive(self):
+        st, _, body = request('GET', '/api/catalog', cookie=COOKIE)
+        self.assertEqual(st, 200)
+        name = json.loads(body)['artists'][0]['artist']
+        st, _, body = request('GET', '/api/artist/' + urllib.parse.quote(name.lower()),
+                              cookie=COOKIE)
+        self.assertEqual(st, 200, 'lowercase /api/artist lookup must resolve')
+        self.assertEqual(json.loads(body)['artist']['artist'], name)
+
+    def test_17_player_markup_contract(self):
+        import re
+        def ids(rel):
+            with open(os.path.join(REPO, rel), encoding='utf-8') as f:
+                html = f.read()
+            if rel.endswith('static/index.html'):
+                html = html[html.index('id="radio-root"'):]
+            return set(re.findall(r'id="([^"]+)"', html))
+        radio = ids('webapp/radio/index.html')
+        inline = ids('webapp/static/index.html')
+        shared = {'audio', 'stage', 'scene', 'reactor', 'motion', 'expand', 'queue',
+                  'rows', 'empty', 'browse', 'pick', 'notice', 'art', 'song',
+                  'byline', 'elapsed', 'progress', 'duration', 'mute', 'volume',
+                  'add', 'drop', 'error', 'stage-title', 'full-title'}
+        missing_radio = shared - radio
+        missing_inline = shared - inline
+        self.assertFalse(missing_radio, f'standalone player missing ids: {missing_radio}')
+        self.assertFalse(missing_inline, f'inline player missing ids: {missing_inline}')
+        # both copies load the same player-info asset version
+        def ver(rel):
+            with open(os.path.join(REPO, rel), encoding='utf-8') as f:
+                m = re.search(r'player-info\.js\?v=(\d+)', f.read())
+            return m.group(1) if m else None
+        self.assertEqual(ver('webapp/radio/index.html'), ver('webapp/static/index.html'))
+
+    def test_18_proxy_throttle_isolated_per_forwarded_client(self):
+        # peer 127.0.0.1 is a trusted proxy in the throwaway server; the real
+        # client is the RIGHTMOST untrusted XFF hop (appending proxies keep
+        # attacker-supplied prefixes, so leftmost entries must be ignored).
+        h1 = {'X-Forwarded-For': '1.2.3.4, 198.51.100.10'}
+        h1b = {'X-Forwarded-For': '5.6.7.8, 198.51.100.10'}
+        h2 = {'X-Forwarded-For': '9.9.9.9, 198.51.100.11'}
+        for _ in range(5):
+            st, _, _ = request('POST', '/api/login', {'password': 'wrong'}, headers=h1)
+            self.assertEqual(st, 401)
+        st, _, _ = request('POST', '/api/login', {'password': 'wrong'}, headers=h1)
+        self.assertEqual(st, 429, 'the offending forwarded client must be throttled')
+        st, _, _ = request('POST', '/api/login', {'password': 'wrong'}, headers=h1b)
+        self.assertEqual(st, 429, 'rotating the spoofed leftmost hop must not reset the bucket')
+        st, hd, _ = request('POST', '/api/login', {'password': PASSWORD}, headers=h2)
+        self.assertEqual(st, 200, 'another forwarded client must not be locked out')
+        c2 = hd.get('Set-Cookie', '').split(';', 1)[0]
+        st, _, _ = request('POST', '/api/logout', {}, cookie=c2)
+        self.assertEqual(st, 200)
+
+    def test_19_numeric_input_validation(self):
+        st, _, body = request('GET', '/api/jobs?meta=1', cookie=COOKIE)
+        before = json.loads(body)['total']
+        bad_music = [
+            {'caption': 'x', 'duration_sec': 'abc'},
+            {'caption': 'x', 'duration_sec': 30, 'seed': 'nope'},
+            {'caption': 'x', 'duration_sec': 30, 'steps': 999},
+            {'caption': 'x', 'duration_sec': 9999},
+        ]
+        for payload in bad_music:
+            st, _, body = request('POST', '/api/jobs/music', payload, cookie=COOKIE)
+            self.assertEqual(st, 400, f'{payload!r} -> HTTP {st} {body[:120]!r}')
+            self.assertIsInstance(json.loads(body).get('error'), str)
+        st, _, body = request('POST', '/api/jobs/cover',
+                              {'a_slug': 'a', 'b_slug': 'b', 'steps': 999}, cookie=COOKIE)
+        self.assertEqual(st, 400)
+        st, _, body = request('POST', '/api/jobs/cover',
+                              {'a_slug': 'a', 'b_slug': 'b', 'seed': 'x'}, cookie=COOKIE)
+        self.assertEqual(st, 400)
+        st, _, body = request('GET', '/api/pairings?limit=abc', cookie=COOKIE)
+        self.assertEqual(st, 400)
+        st, _, body = request('GET', '/api/jobs?meta=1', cookie=COOKIE)
+        self.assertEqual(json.loads(body)['total'], before, 'invalid requests must not create jobs')
+
+    def test_20_cover_reroll_gate_and_validation(self):
+        self.assertIsNotNone(self.JID, 'test_04 did not render a job')
+        st, _, body = request('POST', f'/api/jobs/{self.JID}/cover', {}, cookie=COOKIE)
+        self.assertIn(st, (200, 409, 429), f'first re-roll HTTP {st} {body[:120]!r}')
+        if st == 200:
+            st2, _, body2 = request('POST', f'/api/jobs/{self.JID}/cover', {}, cookie=COOKIE)
+            self.assertIn(st2, (409, 429),
+                          f'second immediate re-roll must be gated, got HTTP {st2} {body2[:120]!r}')
+        st, _, body = request('POST', '/api/jobs/nope/cover', {}, cookie=COOKIE)
+        self.assertEqual(st, 404)
+
 
 
 if __name__ == '__main__':

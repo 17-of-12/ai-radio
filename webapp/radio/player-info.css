@@ -54,6 +54,44 @@
   }
 }
 
+/* ---- "Influences & lyrics" button under the now-playing title ---- */
+.infl-btn{
+  display:inline-flex;
+  align-items:center;
+  align-self:start;
+  width:max-content;
+  max-width:100%;
+  min-width:0;
+  min-height:0;
+  margin:2px 0 0;
+  padding:2px 9px;
+  border:1px solid #2d466e;
+  border-radius:999px;
+  background:#0c1a3166;
+  color:var(--muted,#b6c3de);
+  font:inherit;
+  font-size:.78rem;
+  font-weight:520;
+  line-height:1.35;
+  letter-spacing:.005em;
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  cursor:pointer;
+}
+.infl-btn[hidden]{display:none}
+@media(hover:hover){
+  .infl-btn:hover{
+    color:var(--white,#f4f7fc);
+    border-color:var(--cyan,#20d7e5);
+    background:#132846;
+  }
+}
+.infl-btn:focus-visible{
+  outline:2px solid var(--cyan,#20d7e5);
+  outline-offset:2px;
+}
+
 /* ---- the manage-mode drag grip (player-info.js, desk Radio tab only) ----
    Slimmer than the other row buttons so five of them still fit a row. */
 .drag-btn{
@@ -75,6 +113,23 @@
   cursor:grab;
 }
 .drag-btn:active{cursor:grabbing}
+.drag-btn:focus-visible{outline:2px solid var(--cyan,#20d7e5);outline-offset:2px}
+
+/* touch fallback: explicit move buttons shown on coarse pointers / narrow
+   screens where HTML5 drag-and-drop does not fire */
+.move-ctl{display:none;flex:none;gap:2px;align-items:center;margin:0 2px 0 0}
+.move-btn{
+  display:inline-flex;align-items:center;justify-content:center;
+  width:28px;height:34px;min-width:28px;min-height:34px;padding:0;margin:0;
+  border:1px solid var(--line,#243652);border-radius:9px;background:transparent;
+  color:var(--muted,#b6c3de);font:inherit;font-size:15px;line-height:1;cursor:pointer;
+}
+.move-btn:enabled:hover{background-color:#6583dd1a;color:var(--white,#f4f7fc)}
+.move-btn:focus-visible{outline:2px solid var(--cyan,#20d7e5);outline-offset:2px}
+@media(pointer:coarse), (max-width:640px){
+  .move-ctl{display:inline-flex}
+  .drag-btn{display:none}
+}
 .drag-btn .ti-ico{
   width:15px;
   height:15px;

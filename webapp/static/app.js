@@ -6,12 +6,12 @@
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const state = {
-  artists: [], byName: {}, starters: [],
+  artists: [], byName: {}, byNameFold: {}, starters: [],
   lead: 'a', curA: null, curB: null, src: 'starters', focus: null,
   jobs: [], pollTimer: null,
   // add-band wizard: the job survives modal close (header chip + background poll)
   addJob: null, addTimer: null,
-  radio: { ids: [], missing: [], exporting: false },
+  radio: { ids: [], missing: [], exporting: false }, jobsMeta: { total: 0, hidden: 0 }, jobLookups: {},
   activeTab: 'roster', pendingJob: null, coverFilter: 'all',
   radioDirty: false,
   // curation: the finished-music library (GET /api/library), the add-picker
@@ -21,7 +21,7 @@ const state = {
   captionEdited: false,
   lyricsEdited: false,
   // fusion redesign: pairing-mode filter + the in-place render result card
-  pairingMode: 'compatible', fxJobId: null, fxBody: null, fxDismissed: false,
+  pairingMode: 'compatible', fxJobId: null, fxJobIds: [], fxBody: null, fxDismissed: false,
   audioRestored: false,
   // first-run setup (provisioning)
   setup: null, setupTimer: null, setupFlash: false, setupFlashTimer: null,
@@ -74,6 +74,16 @@ async function boot() {
   try {
     const me = await api('/api/me');
     if (me.password_set && !me.authed) return showLogin();
+    if (me.password_set) {
+      const lo = $('#logout-btn');
+      if (lo) {
+        lo.classList.remove('hidden');
+        lo.addEventListener('click', async () => {
+          try { await fetch('/api/logout', { method: 'POST' }); } catch { /* ignore */ }
+          location.reload();
+        });
+      }
+    }
   } catch { return showLogin(); }
   await loadCatalog();
   bindUI();
@@ -105,10 +115,33 @@ async function doLogin() {
 
 /* -------------------------------------------------------------- catalog */
 
+// Artist lookups are case-insensitive: old/imported jobs can carry a credit
+// like "macklemore" while the roster now stores the canonical "Macklemore".
+function indexArtistNames(list) {
+  state.byName = Object.fromEntries(list.map(a => [a.artist, a]));
+  const fold = Object.create(null);
+  list.forEach(a => {
+    const k = String(a.artist).trim().toLowerCase();
+    if (k && !fold[k]) fold[k] = a;  // first wins on a case-only collision; exact lookup still wins
+  });
+  state.byNameFold = fold;
+}
+function artistRec(name) {
+  const n = String(name ?? '').trim();
+  if (!n) return null;
+  if (Object.prototype.hasOwnProperty.call(state.byName, n)) return state.byName[n];
+  if (Object.prototype.hasOwnProperty.call(state.byNameFold, n.toLowerCase())) return state.byNameFold[n.toLowerCase()];
+  return null;
+}
+function artistName(name) {
+  const r = artistRec(name);
+  return r ? r.artist : String(name ?? '').trim();
+}
+
 async function loadCatalog() {
   const cat = await api('/api/catalog');
   state.artists = cat.artists;
-  state.byName = Object.fromEntries(cat.artists.map(a => [a.artist, a]));
+  indexArtistNames(cat.artists);
   state.nTracks = cat.n_tracks;
   state.nArt = cat.n_art;
   state.starters = await api('/api/starters');
@@ -144,7 +177,7 @@ async function refreshRoster() {
   // the tiles so they trickle in (the search box value is left untouched)
   const cat = await api('/api/catalog');
   state.artists = cat.artists;
-  state.byName = Object.fromEntries(cat.artists.map(a => [a.artist, a]));
+  indexArtistNames(cat.artists);
   state.nTracks = cat.n_tracks;
   state.nArt = cat.n_art;
   const q = $('#roster-search') ? $('#roster-search').value : '';
@@ -265,7 +298,8 @@ function renderSetup() {
   const total = c.total || 0;
   const complete = setupComplete(s);
   const done = s.done || 0;
-  const pct = total ? Math.min(100, Math.round((done / total) * 100)) : 0;
+  const runTotal = s.total || 0;
+  const pct = runTotal ? Math.min(100, Math.round((done / runTotal) * 100)) : 0;
   const dismissed = !s.running && !state.setupFlash && setupDismissed(s);
   const show = s.running || state.setupFlash || (!complete && !dismissed);
   card.classList.toggle('hidden', !show);
@@ -293,7 +327,10 @@ function renderSetup() {
   }
   if (s.running) {
     const eta = s.eta_s == null ? '—' : `~${fmtSetupDur(s.eta_s)} remaining`;
-    text.textContent = `provisioning artists — ${done} / ${total} (${pct}%) · ${counts} · ${fmtSetupDur(s.elapsed_s || 0)} elapsed · ${eta}`;
+    const workN = runTotal || total || 0;
+    const workPct = runTotal ? pct : 0;
+    const covered = total && runTotal && total > runTotal ? ` (${total - runTotal} of ${total} already covered)` : '';
+    text.textContent = `backfilling missing metadata — ${done} / ${workN} artist${workN === 1 ? '' : 's'} (${workPct}%)${covered} · ${counts} · ${fmtSetupDur(s.elapsed_s || 0)} elapsed · ${eta}`;
     startBtn.classList.add('hidden');
     stopBtn.classList.remove('hidden');
     if (dismissBtn) dismissBtn.classList.add('hidden');
@@ -309,7 +346,8 @@ function renderSetup() {
     if (artMissing) gaps.push(`${artMissing} missing artwork`);
     if (linkMissing) gaps.push(`${linkMissing} missing links`);
     if (aboutMissing) gaps.push(`${aboutMissing} missing about`);
-    text.textContent = `setup incomplete — ${gaps.join(' · ') || 'metadata gaps'} (${counts})${done > 0 ? ` · ${done}/${total} done last run` : ''}`;
+    const lastRun = runTotal ? ` · last run: ${done}/${runTotal} done` : '';
+    text.textContent = `setup incomplete — ${gaps.join(' · ') || 'metadata gaps'} (${counts})${lastRun}`;
     startBtn.classList.remove('hidden');
     startBtn.textContent = artMissing === 0 ? 'backfill metadata' : (done > 0 ? 'resume' : 'start');
     if (dismissBtn) dismissBtn.classList.remove('hidden');
@@ -887,8 +925,8 @@ async function openArtist(name) {
   const memberBlocks = (a.members && a.members.length)
     ? `<h3>Members</h3>` + a.members.map(m => `
       <div class="member-block">
-        <div class="member-name">${state.byName[m.artist]
-          ? `<button class="linklike" data-attr="${esc(m.artist)}">${esc(m.artist)}</button>`
+        <div class="member-name">${artistRec(m.artist)
+          ? `<button class="linklike" data-attr="${esc(artistName(m.artist))}">${esc(artistName(m.artist))}</button>`
           : esc(m.artist)}</div>
         ${m.about ? `<p class="modal-about small">${esc(m.about)}</p>` : ''}
         ${linksHtml(m.links)}
@@ -941,7 +979,7 @@ function initials(name) {
 // Small square art thumbnail for sidebar rows: real cover when the catalog
 // has one, monogram tile otherwise.
 function artThumb(name, cls) {
-  const a = state.byName[name];
+  const a = artistRec(name);
   if (a && a.has_art && a.slug)
     return `<img class="${cls}" src="/art/${encodeURIComponent(a.slug)}.jpg" alt="" loading="lazy">`;
   return `<div class="${cls} fx-mono">${esc(initials(name))}</div>`;
@@ -957,7 +995,7 @@ function renderStarters() {
     <div class="starter" data-i="${i}" title="Click to load this pair — then pick the lead with the A/B cards">
       <div class="starter-head">
         ${artThumb(s.a, 'fx-thumb')}<span class="jp-x">×</span>${artThumb(s.b, 'fx-thumb')}
-        <span class="starter-names"><b>${esc(s.a)}</b> × <b>${esc(s.b)}</b></span>
+        <span class="starter-names"><b>${esc(s.a)}</b>&nbsp;×&nbsp;<b>${esc(s.b)}</b></span>
         <span class="chip ${s.mode}">${s.mode}</span>
       </div>
       <div class="starter-note">${esc(s.note)}${s.try ? ` Try: ${esc(s.try)}.` : ''}</div>
@@ -998,9 +1036,12 @@ function setSrc(src) {
 
 async function selectFocusArtist(name) {
   if (!name) return;
-  if (!state.byName[name]) return toast('unknown artist — use the dropdown suggestions');
+  const rec = artistRec(name);
+  if (!rec) return toast('unknown artist — use the dropdown suggestions');
+  name = rec.artist;
+  if ($('#focus-artist').value !== name) $('#focus-artist').value = name;
   state.focus = name;
-  const a = state.byName[name];
+  const a = rec;
   const artUrl = a.has_art
     ? `/art/${encodeURIComponent(a.slug)}.jpg`
     : null;
@@ -1052,7 +1093,7 @@ async function loadPairings(mode) {
     <div class="pairing" data-i="${i}" title="Click to fuse ${esc(p.anchor)} with ${esc(p.partner)}">
       <div class="pairing-head">
         ${artThumb(p.anchor, 'fx-thumb')}<span class="jp-x">×</span>${artThumb(p.partner, 'fx-thumb')}
-        <span class="pairing-names"><b>${esc(p.anchor)}</b> × <b>${esc(p.partner)}</b></span>
+        <span class="pairing-names"><b>${esc(p.anchor)}</b>&nbsp;×&nbsp;<b>${esc(p.partner)}</b></span>
         <span class="chip ${p.mode}">${p.mode}</span>
       </div>
       <div class="pairing-meta">
@@ -1068,8 +1109,10 @@ async function loadPairings(mode) {
 }
 
 function setPair(aName, bName, lead, followCaption) {
-  const nextA = state.byName[aName] ? aName : state.curA;
-  const nextB = bName !== undefined ? bName : state.curB;
+  const recA = artistRec(aName);
+  const recB = bName !== undefined ? artistRec(bName) : null;
+  const nextA = recA ? recA.artist : state.curA;
+  const nextB = recB ? recB.artist : state.curB;
   if (nextA !== state.curA || nextB !== state.curB) {
     state.captionEdited = false;
     state.lyricsEdited = false;
@@ -1149,7 +1192,7 @@ function followLeadCaption(starter) {
 
 function renderSlot(which, name) {
   const el = $(`#slot-${which}`);
-  const a = name && state.byName[name];
+  const a = name && artistRec(name);
   if (!a) {
     el.innerHTML = `<span class="slot-label">${which.toUpperCase()}</span><div class="slot-empty">pick an artist</div>`;
     return;
@@ -1177,13 +1220,25 @@ function setLyricsAuto(text) {
   updateLyricsCount();
 }
 
+function lyricsSummary(v) {
+  const lines = v.split('\n').filter(l => l.trim() && !l.trim().startsWith('[')).length;
+  return v.trim() ? `${lines} sung lines · ${v.trim().length} chars` : '';
+}
+
 function updateLyricsCount() {
   const el = $('#lyrics-count');
   if (!el) return;
   const v = $('#lyrics').value;
-  const lines = v.split('\n').filter(l => l.trim() && !l.trim().startsWith('[')).length;
-  el.textContent = v.trim() ? `${lines} sung lines · ${v.trim().length} chars` : '';
+  const txt = lyricsSummary(v);
+  el.textContent = txt;
   el.className = 'fx-count muted small';
+  const dlgCount = $('#lyrics-dialog-count');
+  if (dlgCount) dlgCount.textContent = txt;
+  const dlgInput = $('#lyrics-dialog-input');
+  if (dlgInput && dlgInput.value !== v) dlgInput.value = v;
+  const dlgHint = $('#lyrics-dialog-hint');
+  const inlineHint = $('#lyrics-hint');
+  if (dlgHint && inlineHint) dlgHint.textContent = inlineHint.textContent;
 }
 
 async function writeLyrics() {
@@ -1264,7 +1319,22 @@ function fxMeta(job) {
 function renderFxResult(job) {
   const box = $('#fx-result');
   if (!box) return;
-  const sig = [job.status, job.cover_url || '', job.wall_s || 0].join('|');
+  // Other Fusion-queued jobs waiting behind the shown card. Keep the active
+  // render on screen and list follow-ups instead of clobbering its progress
+  // when another track is queued from the Fusion tab.
+  const pending = state.fxJobIds
+    .filter(id => id !== job.id)
+    .map(id => {
+      const j = state.jobs.find(x => x.id === id);
+      if (!j) return 'queued render';
+      if (j.status !== 'queued') return null;
+      return j.label || j.title || `${j.a || ''} × ${j.b || ''}`.trim() || 'queued render';
+    })
+    .filter(Boolean);
+  const pendingHtml = pending.length
+    ? `<div class="fx-res-queued">${pending.length} more queued — ${esc(pending.join(', '))}</div>` : '';
+  const sig = [job.status, job.cover_url || '', job.wall_s || 0,
+    job.cover_status || '', pending.join('|')].join('|');
   if (box.dataset.jobId === job.id && box.dataset.sig === sig) return;
   box.dataset.jobId = job.id;
   box.dataset.status = job.status;
@@ -1279,6 +1349,7 @@ function renderFxResult(job) {
           <span class="fx-res-elapsed">${elapsed}</span>
         </div>
         <div class="fx-res-meta">${esc(fxMeta(job))}</div>
+        ${pendingHtml}
         <div class="fx-indet"><div></div></div>
         <div class="fx-res-actions">
           <button type="button" class="fx-ghost fx-res-open">Open in Queue</button>
@@ -1292,6 +1363,7 @@ function renderFxResult(job) {
       ? `<img class="fx-res-art" src="${esc(job.cover_url)}" alt="">${mono}`
       : `<div class="fx-res-art fx-mono">${esc(initials(job.a || job.b || jobTitle(job)))}</div>`;
     const inPlayer = state.radio.ids.includes(job.id);
+    const coverBusy = job.cover_status === 'queued' || job.cover_status === 'rendering';
     box.innerHTML = `
       <div class="fx-card fx-res-card done">
         <div class="fx-res-head">
@@ -1303,9 +1375,11 @@ function renderFxResult(job) {
           ${thumb}
           <div class="fx-res-meta">${esc(fxMeta(job))}</div>
         </div>
+        ${pendingHtml}
         <audio controls preload="metadata" src="${esc(url)}"></audio>
         <div class="fx-res-actions">
           <button type="button" class="primary fx-res-add" data-id="${esc(job.id)}"${inPlayer ? ' disabled' : ''}>${inPlayer ? 'In player' : 'Add to player'}</button>
+          <button type="button" class="fx-ghost fx-res-cover" data-id="${esc(job.id)}"${coverBusy ? ' disabled' : ''}>${coverBusy ? 'cover…' : 'Re-roll cover'}</button>
           <button type="button" class="fx-ghost fx-res-open">Open in Queue</button>
           <button type="button" class="fx-ghost fx-res-dismiss">Dismiss</button>
         </div>
@@ -1321,6 +1395,7 @@ function renderFxResult(job) {
       <div class="fx-card fx-res-card failed">
         <div class="fx-res-head"><strong>Render failed</strong></div>
         <div class="job-error">${esc(job.error || 'render failed')}</div>
+        ${pendingHtml}
         <div class="fx-res-actions">
           <button type="button" class="primary fx-res-retry" data-id="${esc(job.id)}">Try again</button>
           <button type="button" class="fx-ghost fx-res-open">Open in Queue</button>
@@ -1339,9 +1414,24 @@ function renderFxResult(job) {
 function updateFxResult(force) {
   const box = $('#fx-result');
   if (!box) return;
-  if (!state.fxJobId || state.fxDismissed) { box.classList.add('hidden'); return; }
-  const job = state.jobs.find(j => j.id === state.fxJobId);
+  if (state.fxDismissed) { box.classList.add('hidden'); return; }
+  if (!state.fxJobIds.length && !state.fxJobId) { box.classList.add('hidden'); return; }
+  const tracked = state.fxJobIds
+    .map(id => state.jobs.find(j => j.id === id))
+    .filter(Boolean);
+  let job = null;
+  if (tracked.length) {
+    // keep showing the render in flight; queued follow-ups are listed in the
+    // card instead of replacing it. When nothing is active, show the most
+    // recently queued finished/failed job.
+    job = tracked.find(j => j.status === 'rendering')
+      || tracked.find(j => j.status === 'queued')
+      || tracked[tracked.length - 1];
+  } else if (state.fxJobId) {
+    job = state.jobs.find(j => j.id === state.fxJobId) || null;
+  }
   if (!job) return; // older than the 200-job window — keep whatever is showing
+  state.fxJobId = job.id;
   if (force) delete box.dataset.jobId;
   const playing = box.querySelector('audio');
   const wasPlaying = playing && !playing.paused && playing.currentTime > 0;
@@ -1361,6 +1451,7 @@ function updateFxResult(force) {
 function dismissFxResult() {
   state.fxDismissed = true;
   state.fxJobId = null;
+  state.fxJobIds = [];
   const box = $('#fx-result');
   if (box) {
     box.innerHTML = '';
@@ -1376,6 +1467,7 @@ async function retryFxRender() {
   if (!body) return toast('nothing to retry — queue a new render');
   try {
     const d = await api('/api/jobs/music', { method: 'POST', body: JSON.stringify(body) });
+    state.fxJobIds = [d.job_id];
     state.fxJobId = d.job_id;
     state.fxBody = body;
     state.fxDismissed = false;
@@ -1438,13 +1530,14 @@ function linksHtml(links) {
 function artistAttribution(name) {
   const n = String(name ?? '').trim();
   if (!n) return { name: n, members: [] };
-  const rec = state.byName[n] || null;
+  const rec = artistRec(n);
   const sideMembers = rec && Array.isArray(rec.members) ? rec.members : [];
   const block = comp => {
-    const r = state.byName[comp] || null;
-    const m = sideMembers.find(x => x && x.artist === comp) || null;
+    const r = artistRec(comp);
+    const m = sideMembers.find(x => x && x.artist &&
+      String(x.artist).toLowerCase() === String(comp).toLowerCase()) || null;
     return {
-      name: comp,
+      name: (r && r.artist) || comp,
       style: (r && r.style) || '',
       about: (r && r.about) || (m && m.about) || '',
       links: (r && r.links) || (m && m.links) || {},
@@ -1477,7 +1570,14 @@ function schedulePoll() {
 
 async function pollJobs() {
   try {
-    state.jobs = await api('/api/jobs');
+    const data = await api('/api/jobs?meta=1');
+    if (Array.isArray(data)) {
+      state.jobs = data;
+      state.jobsMeta = { total: data.length, hidden: 0 };
+    } else {
+      state.jobs = data.jobs || [];
+      state.jobsMeta = { total: data.total ?? state.jobs.length, hidden: data.hidden || 0 };
+    }
   } catch {
     schedulePoll(); // fetch failed — keep the cadence alive
     return;
@@ -1491,6 +1591,14 @@ async function pollJobs() {
     const el = j.started ? fmtElapsed((Date.now() / 1000) - j.started) : '…';
     h.textContent = `${j.kind === 'music' ? '♪' : '▣'} ${j.status} ${el}`;
   } else h.textContent = '';
+  const hn = $('#job-history-note');
+  if (hn) {
+    const hidden = state.jobsMeta.hidden || 0;
+    hn.classList.toggle('hidden', hidden <= 0);
+    hn.textContent = hidden > 0
+      ? `showing the newest ${state.jobs.length} of ${state.jobsMeta.total} jobs — ${hidden} older job${hidden === 1 ? '' : 's'} not listed here (backups remain in the library archive).`
+      : '';
+  }
   renderJobs();
   updateFxResult();
   renderCoverResults();
@@ -1522,18 +1630,18 @@ function artistSlug(name) {
   // the catalog's own slug — the single source of truth for art paths. A name
   // that is not in the catalog (polluted credit strings, one-off typos) resolves
   // to '' so callers skip the art request instead of fabricating a 404 URL.
-  const a = state.byName[name];
+  const a = artistRec(name);
   return a && a.slug ? a.slug : '';
 }
 
 function jobArt(name) {
-  const a = state.byName[name];
+  const a = artistRec(name);
   const s = artistSlug(name);
   return a && s && a.has_art ? `/art/${encodeURIComponent(s)}.jpg` : '';
 }
 
 function jobStyle(name) {
-  const a = state.byName[name];
+  const a = artistRec(name);
   return a && a.style ? a.style : '';
 }
 
@@ -1547,25 +1655,30 @@ function musicJobCard(j, badge, el, wall) {
   const lyricText = (j.lyrics || '').trim();
   const sungLines = lyricText ? lyricText.split('\n').filter(l => l.trim() && !l.trim().startsWith('[')).length : 0;
   const vocalChip = lyricText
-    ? `<button class="chip vocal chip-lyrics" data-id="${j.id}" title="open the track's details — jumps to the lyrics">♪ vocals · ${sungLines} lines</button>`
+    ? `<button class="chip vocal chip-lyrics" data-id="${j.id}" title="open the track's details — jumps to the lyrics">♪ vocals · ${sungLines} line${sungLines === 1 ? '' : 's'}</button>`
     : '<span class="chip">instrumental</span>';
+  const capLen = (j.caption || '').trim().length;
+  const captionChip = capLen
+    ? `<button class="chip chip-caption" data-id="${j.id}" title="open the track's details — jumps to the caption">caption · ${capLen} char${capLen === 1 ? '' : 's'}</button>`
+    : '';
   // jobArt() is '' for names that aren't in the catalog (polluted credits) or
   // that have no art on disk — skip the <img> in that case so we never fire a
   // broken-image request (onerror removes the element as belt-and-braces).
   const artA = jobArt(a), artB = jobArt(b);
   const coverHtml = j.cover_url
     ? `<img class="job-cover" src="${j.cover_url}" loading="lazy" alt="mashup cover">`
-    : `<div class="job-cover-ph">${a && b && artA && artB ? `<img src="${artA}" loading="lazy" alt="" onerror="this.remove()"><img src="${artB}" loading="lazy" alt="" onerror="this.remove()">` : '♪'}</div>`;
+    : `<div class="job-cover-ph">${a && b && artA && artB ? `<img class="job-art" src="${artA}" loading="lazy" alt=""><img class="job-art" src="${artB}" loading="lazy" alt="">` : '♪'}</div>`;
   const coverBadge = j.cover_status === 'rendering' ? '<span class="job-cover-badge">cover…</span>'
     : j.cover_status === 'failed' ? `<span class="job-cover-badge err" title="${esc(j.cover_error || '')}">no cover</span>` : '';
+  const aDisp = artistName(a), bDisp = artistName(b);
   const pairHtml = a && b ? `
       <div class="job-pair">
-        <span class="jp-artist ${j.lead === 'a' ? 'lead' : ''}">${artA ? `<img src="${artA}" loading="lazy" alt="" onerror="this.remove()">` : ''}<span><b>${esc(a)}</b>${j.lead === 'a' ? ' <span class="lead-mark">leads</span>' : ''}</span></span>
+        <span class="jp-artist ${j.lead === 'a' ? 'lead' : ''}">${artA ? `<img class="job-art" src="${artA}" loading="lazy" alt="">` : ''}<span><b>${esc(aDisp)}</b>${j.lead === 'a' ? ' <span class="lead-mark">leads</span>' : ''}</span></span>
         <span class="jp-x">×</span>
-        <span class="jp-artist ${j.lead === 'b' ? 'lead' : ''}">${artB ? `<img src="${artB}" loading="lazy" alt="" onerror="this.remove()">` : ''}<span><b>${esc(b)}</b>${j.lead === 'b' ? ' <span class="lead-mark">leads</span>' : ''}</span></span>
+        <span class="jp-artist ${j.lead === 'b' ? 'lead' : ''}">${artB ? `<img class="job-art" src="${artB}" loading="lazy" alt="">` : ''}<span><b>${esc(bDisp)}</b>${j.lead === 'b' ? ' <span class="lead-mark">leads</span>' : ''}</span></span>
       </div>
       <div class="job-styles muted small">${esc(jobStyle(a))}${jobStyle(a) && jobStyle(b) ? ' × ' : ''}${esc(jobStyle(b))}</div>` : '';
-  const title = j.label ? esc(j.label) : (j.title ? esc(j.title) : (a && b ? `${esc(a)} × ${esc(b)}` : 'music'));
+  const title = j.label ? esc(j.label) : (j.title ? esc(j.title) : (a && b ? `${esc(aDisp)} × ${esc(bDisp)}` : 'music'));
   return `<article class="job music ${j.status}">
     <div class="job-cover-wrap">${coverHtml}${coverBadge}</div>
     <div class="job-body">
@@ -1576,19 +1689,17 @@ function musicJobCard(j, badge, el, wall) {
       ${pairHtml}
       <div class="job-params">
         ${vocalChip}
+        ${captionChip}
         <span class="chip">dur ${fmtElapsed(j.duration_sec)}</span>
         <span class="chip">seed ${j.seed}</span>
         <span class="chip">steps ${j.steps ?? 15}</span>
         ${j.created ? `<span class="chip">queued ${jobTime(j.created)}</span>` : ''}
         <span class="job-id muted">${j.id}</span>
       </div>
-      ${j.status === 'done' && j.url ? `<audio controls preload="metadata" src="${j.url}"></audio>` : ''}
       ${j.error ? `<div class="job-error">${esc(j.error)}</div>` : ''}
-      <details class="job-details"><summary>caption</summary>
-        <div class="job-caption">${esc(j.caption || '')}</div>
-      </details>
       <div class="job-actions">
         ${j.status === 'done' && j.url ? `<a class="small" href="${j.url}" download>download wav</a> <a class="small" href="${j.url.replace(/\.wav$/, '.mp3')}" download>download mp3</a>` : ''}
+        ${j.status === 'done' ? `<button class="small job-reroll" data-id="${esc(j.id)}" title="write a new cover prompt and draw a fresh cover"${j.cover_status === 'rendering' || j.cover_status === 'queued' ? ' disabled' : ''}>${j.cover_status === 'rendering' || j.cover_status === 'queued' ? 'cover…' : 're-roll cover'}</button>` : ''}
         <button class="small job-detail" data-id="${j.id}" title="everything used to make this track">details</button>
         ${j.status === 'failed' ? `<button class="small retry" data-id="${j.id}">retry</button>` : ''}
         ${j.status === 'done' || j.status === 'failed' ? `<button class="small danger del-job" data-id="${j.id}" title="delete job and its files">delete</button>` : ''}
@@ -1827,14 +1938,22 @@ async function handleRadioMessage(d) {
       .catch(err => toast('player update failed: ' + err.message));
   } else if (d.type === 'airadio:reorderTracks') {
     if (!Array.isArray(d.ids)) return;
-    const ids = d.ids.map(String);
-    if (!state.radio.ids.length) await loadRadio();
+    await loadRadio();   // refresh: never validate against a stale published list
     const cur = state.radio.ids;
     // the player may only re-order what the desk already published — no adding,
-    // no dropping, no inventing ids
-    if (ids.length !== cur.length) return;
-    if ([...ids].sort().join('\u0001') !== [...cur].sort().join('\u0001')) return;
-    if (ids.every((id, i) => id === cur[i])) return;  // nothing moved
+    // no dropping, no inventing ids (validator is unit-tested in Node)
+    const validate = (window.AIRadioValidate && window.AIRadioValidate.validReorder)
+      || ((ids, curIds) => {
+        const next = ids.map(String);
+        if (next.length !== curIds.length) return null;
+        if ([...next].sort().join('\u0001') !== [...curIds].sort().join('\u0001')) return null;
+        return next.every((id, i) => id === curIds[i]) ? null : next;
+      });
+    const ids = validate(d.ids, cur);
+    if (!ids) {
+      toast('player order rejected — playlist was refreshed');
+      return;
+    }
     try {
       await api('/api/radio/order', { method: 'POST', body: JSON.stringify({ ids }) });
       await loadRadio();
@@ -1860,6 +1979,7 @@ async function loadRadio() {
   try {
     const d = await api('/api/radio/playlist');
     state.radio = { ids: d.ids || [], missing: d.missing || [], exporting: !!d.exporting };
+    Object.keys(state.jobLookups).forEach(id => { if (state.jobLookups[id] === 'error') delete state.jobLookups[id]; });
   } catch { return; }
   renderLibrary();
 }
@@ -1907,6 +2027,25 @@ function thumbHtml(j) {
   return `<span class="lib-thumb-wrap"><span class="lib-thumb fx-mono">${mono}</span>${img}</span>`;
 }
 
+async function lookupMissingJob(id) {
+  if (!id || (state.jobLookups[id] && state.jobLookups[id] !== 'error')) return;
+  state.jobLookups[id] = 'loading';
+  try {
+    const job = await api('/api/jobs/' + encodeURIComponent(id));
+    if (job && job.id) {
+      state.jobLookups[id] = 'found';
+      if (job.kind === 'music' && job.status === 'done' &&
+          !state.library.some(j => j.id === id)) state.library.push(job);
+    } else {
+      state.jobLookups[id] = 'missing';
+    }
+  } catch (e) {
+    state.jobLookups[id] = (e && e.status === 404) ? 'missing' : 'error';
+  }
+  renderPlayerRows();
+  renderTrackRows();
+}
+
 function renderPlayerRows() {
   const box = $('#lp-rows');
   if (!box) return;
@@ -1914,6 +2053,7 @@ function renderPlayerRows() {
   // holds the full history), falling back to the recent jobs poll. Published
   // ids whose job is gone (deleted) keep a placeholder row, not a vanishing one.
   const byId = new Map(state.library.map(j => [j.id, j]));
+  const missingSet = new Set(state.radio.missing || []);
   const resolved = state.radio.ids.map(id => byId.get(id) || state.jobs.find(j => j.id === id) || null);
   $('#lp-count').textContent = state.radio.ids.length;
   $('#lp-count').classList.toggle('hidden', !state.radio.ids.length);
@@ -1921,18 +2061,25 @@ function renderPlayerRows() {
   $('#lp-exporting').classList.toggle('hidden', !state.radio.exporting);
   box.innerHTML = resolved.map((j, i) => {
     const id = state.radio.ids[i];
-    if (!j) return `
+    if (!j) {
+      let why = 'loading…';
+      if (missingSet.has(id)) why = 'job deleted';
+      else if (state.jobLookups[id] === 'missing') why = 'job not found';
+      else if (state.jobLookups[id] === 'error') why = 'lookup failed';
+      else lookupMissingJob(id);
+      return `
     <div class="lp-row missing" data-id="${esc(id)}">
       <span class="lp-order">${i + 1}</span>
       <span class="lib-thumb-wrap"><span class="lib-thumb fx-mono">?</span></span>
       <div class="lrow-copy">
-        <div class="lrow-title muted">track unavailable — job missing</div>
+        <div class="lrow-title muted">track unavailable — ${esc(why)}</div>
         <div class="lrow-artist muted">${esc(id)}</div>
       </div>
       <span class="lrow-actions">
         <button type="button" class="lib-icon-btn lp-remove danger-text" data-id="${esc(id)}" aria-label="Remove from the player" title="Remove from the player">Remove</button>
       </span>
     </div>`;
+    }
     return `
     <div class="lp-row" data-id="${j.id}">
       <span class="lp-order">${i + 1}</span>
@@ -2028,7 +2175,10 @@ async function onTrackListClick(e) {
    server toggles), re-read the playlist, and mark the player dirty. */
 async function setPublished(id, want) {
   if (state.radio.ids.includes(id) === want) return;
-  await api('/api/radio/publish', { method: 'POST', body: JSON.stringify({ id }) });
+  await api('/api/radio/publish', {
+    method: 'POST',
+    body: JSON.stringify({ id, action: want ? 'add' : 'remove' }),
+  });
   await loadRadio();
   state.radioDirty = true;
 }
@@ -2104,7 +2254,7 @@ function maybeRestorePlayback() {
   try { s = JSON.parse(localStorage.getItem(PLAY_KEY) || 'null'); } catch { return; }
   if (!s || !s.src) return;
   if (Date.now() - (s.at || 0) > 24 * 3600 * 1000) return;
-  const au = [...document.querySelectorAll('#job-list audio')].find(a => a.getAttribute('src') === s.src);
+  const au = [...document.querySelectorAll('#fx-result audio, #job-list audio')].find(a => a.getAttribute('src') === s.src);
   if (!au) return;
   const setup = () => {
     try { if (s.t > 0) au.currentTime = s.t; } catch { /* not seekable yet */ }
@@ -2161,8 +2311,8 @@ function openJobModal(j) {
     : `cover · ${nameForSlug(j.a_slug || '')} × ${nameForSlug(j.b_slug || '')}`;
   const subBits = [];
   if (isMusic) {
-    if (a && b) subBits.push(`${a} × ${b}`);
-    if (j.lead) subBits.push(`${j.lead === 'a' ? a : b} leads`);
+    if (a && b) subBits.push(`${artistName(a)} × ${artistName(b)}`);
+    if (j.lead) subBits.push(`${j.lead === 'a' ? artistName(a) : artistName(b)} leads`);
     if (j.title && j.label) subBits.push(`auto title: ${j.title}`);
   } else {
     subBits.push('FLUX.3 Image Klein multi-reference blend');
@@ -2189,15 +2339,15 @@ function openJobModal(j) {
     actions += `<a class="small" href="${j.url}" download>download wav</a> <a class="small" href="${j.url.replace(/\.wav$/, '.mp3')}" download>download mp3</a>`;
   }
   if (isMusic && a && b && j.status === 'done') {
-    actions += `<button class="small jm-newcover" title="write a new prompt with qwen4 and redraw the cover">new cover</button>`;
+    actions += `<button class="small jm-newcover" title="write a new cover prompt with qwen4 and draw a fresh cover">re-roll cover</button>`;
   }
   if (!isMusic && j.status === 'done' && j.url) actions += `<a class="small" href="${j.url}" download>download png</a>`;
   $('#jm-actions').innerHTML = actions;
   const nc = $('#jm-actions .jm-newcover');
   if (nc) nc.addEventListener('click', async () => {
     nc.disabled = true;
-    try { await api(`/api/jobs/${j.id}/cover`, { method: 'POST', body: '{}' }); toast('drawing a new cover…'); pollJobs(); }
-    catch (e) { toast('cover regen failed: ' + e.message); nc.disabled = false; }
+    await rerollCover(j.id, nc);
+    closeJobModal();
   });
 
   const cells = [];
@@ -2205,7 +2355,7 @@ function openJobModal(j) {
     cells.push(statCell('duration', j.duration_sec ? `${fmtElapsed(j.duration_sec)} · ${Math.round(j.duration_sec)} s` : ''));
     cells.push(statCell('seed', j.seed));
     cells.push(statCell('steps', j.steps ?? 15));
-    cells.push(statCell('lead', j.lead ? `${String(j.lead).toUpperCase()} — ${j.lead === 'a' ? a : b}` : ''));
+    cells.push(statCell('lead', j.lead ? `${String(j.lead).toUpperCase()} — ${j.lead === 'a' ? artistName(a) : artistName(b)}` : ''));
     cells.push(statCell('model', 'ACE-Music-V1-Flash (ace-music-flash)'));
     cells.push(statCell('vocals', (j.lyrics || '').trim() ? `${sungLineCount(j.lyrics)} sung lines` : 'instrumental'));
     cells.push(statCell('render wall', j.wall_s ? `${fmtElapsed(j.wall_s)} · ${Math.round(j.wall_s)} s` : ''));
@@ -2319,6 +2469,20 @@ function switchTab(name) {
   if (name === 'roster' && state.setup && !state.setup.running) loadSetup();
 }
 
+async function rerollCover(id, btn) {
+  if (!id) return;
+  const old = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = 'cover…'; }
+  try {
+    await api(`/api/jobs/${encodeURIComponent(id)}/cover`, { method: 'POST', body: '{}' });
+    toast('re-rolling cover — new prompt and seed');
+    startPolling(true);
+  } catch (e) {
+    toast('cover re-roll failed: ' + e.message);
+    if (btn) { btn.disabled = false; btn.textContent = old || 're-roll cover'; }
+  }
+}
+
 function bindUI() {
   $$('.tab').forEach(t => t.addEventListener('click', () => switchTab(t.dataset.tab)));
   $('#lp-open-player')?.addEventListener('click', () => switchTab('radio'));
@@ -2338,15 +2502,17 @@ function bindUI() {
   });
 
   $('#free-go').addEventListener('click', () => {
-    const a = $('#free-a').value.trim(), b = $('#free-b').value.trim();
-    if (!state.byName[a] || !state.byName[b]) return toast('unknown artist — use the dropdown suggestions');
+    const ra = artistRec($('#free-a').value), rb = artistRec($('#free-b').value);
+    if (!ra || !rb) return toast('unknown artist — use the dropdown suggestions');
     state.captionEdited = false;
-    setPair(a, b, 'a', true);
+    setPair(ra.artist, rb.artist, 'a', true);
   });
   for (const id of ['#free-a', '#free-b'])
     $(id).addEventListener('change', e => {
-      const v = e.target.value.trim();
-      if (!state.byName[v]) return;
+      const rec = artistRec(e.target.value);
+      if (!rec) return;
+      const v = rec.artist;
+      if (e.target.value !== v) e.target.value = v;
       const a = id === '#free-a' ? v : state.curA;
       const b = id === '#free-b' ? v : state.curB;
       // once both sides are set, draft the caption/lyrics like any other pair pick
@@ -2382,6 +2548,25 @@ function bindUI() {
     updateLyricsCount();
   });
   $('#lyrics-btn').addEventListener('click', writeLyrics);
+  $('#lyrics-expand').addEventListener('click', () => {
+    const dlg = $('#lyrics-dialog'), inp = $('#lyrics-dialog-input');
+    inp.value = $('#lyrics').value;
+    updateLyricsCount();
+    if (dlg.showModal) dlg.showModal(); else dlg.setAttribute('open', '');
+    inp.focus();
+  });
+  $('#lyrics-dialog-close').addEventListener('click', () => $('#lyrics-dialog').close());
+  $('#lyrics-dialog-x').addEventListener('click', () => $('#lyrics-dialog').close());
+  $('#lyrics-dialog-input').addEventListener('input', e => {
+    $('#lyrics').value = e.target.value;
+    state.lyricsEdited = true;
+    updateVocalsNote();
+    updateLyricsCount();
+  });
+  $('#lyrics-dialog').addEventListener('close', () => {
+    const b = $('#lyrics-expand');
+    if (b && b.focus) b.focus();
+  });
   updateVocalsNote();
   updateLyricsCount();
   updateCaptionCount();
@@ -2401,17 +2586,22 @@ function bindUI() {
     $('#render-hint').textContent = 'queueing…';
     try {
       const d = await api('/api/jobs/music', { method: 'POST', body: JSON.stringify(body) });
-      // in-place result: stay on the Fusion tab, track the job in #fx-result
-      state.fxJobId = d.job_id;
+      // in-place result: keep an in-flight render on screen and show a
+      // follow-up as queued beneath it instead of clobbering its progress
+      const curTracked = state.jobs.find(j => j.id === state.fxJobId);
+      const keepActive = !!(curTracked && (curTracked.status === 'queued' || curTracked.status === 'rendering'));
+      state.fxJobIds.push(d.job_id);
+      if (!keepActive) state.fxJobId = d.job_id;
       state.fxBody = body;
       state.fxDismissed = false;
       $('#render-hint').textContent = '';
-      toast('render queued');
-      renderFxResult({
+      if (keepActive) updateFxResult(true);
+      else renderFxResult({
         id: d.job_id, kind: 'music', status: 'queued', created: Date.now() / 1000,
         duration_sec: body.duration_sec, seed: body.seed,
         a: body.a, b: body.b, lead: body.lead, label: body.label,
       });
+      toast(keepActive ? 'render queued — starts after the current one' : 'render queued');
       startPolling(true);
     } catch (e) {
       $('#render-hint').textContent = e.message;
@@ -2440,6 +2630,7 @@ function bindUI() {
       } catch (err) { toast('player update failed: ' + err.message); }
       return;
     }
+    if (b.classList.contains('fx-res-cover')) { rerollCover(b.dataset.id, b); return; }
     if (b.classList.contains('fx-res-retry')) retryFxRender();
   });
 
@@ -2522,7 +2713,9 @@ function bindUI() {
   $('#lib-rows').addEventListener('click', onTrackListClick);
   document.addEventListener('error', e => {
     const t = e.target;
-    if (t && t.tagName === 'IMG' && t.classList.contains('thumb-img')) t.style.display = 'none';
+    if (!t || t.tagName !== 'IMG') return;
+    if (t.classList.contains('thumb-img')) t.style.display = 'none';
+    else if (t.classList.contains('job-art') && t.remove) t.remove();
   }, true);
   $('#picker-rows').addEventListener('click', onTrackListClick);
 
@@ -2534,19 +2727,26 @@ function bindUI() {
       b.dataset.aSlug, b.dataset.bSlug, b.dataset.aName, b.dataset.bName);
   });
   $('#job-list').addEventListener('click', e => {
+    const rr = e.target.closest('.job-reroll');
+    if (rr) {
+      if (!rr.disabled) rerollCover(rr.dataset.id, rr);
+      return;
+    }
     const d = e.target.closest('.job-detail');
     if (d) {
       const j = state.jobs.find(x => x.id === d.dataset.id);
       if (j) openJobModal(j);
       return;
     }
-    // vocals chip: open the job modal and jump to the (read-only) lyrics
-    const b = e.target.closest('.chip-lyrics');
+    // chips: open the job modal and jump to the relevant read-only section
+    const lyr = e.target.closest('.chip-lyrics');
+    const cap = e.target.closest('.chip-caption');
+    const b = lyr || cap;
     if (!b) return;
     const j = state.jobs.find(x => x.id === b.dataset.id);
     if (!j) return;
     openJobModal(j);
-    $('#jm-lyrics-wrap').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    $(lyr ? '#jm-lyrics-wrap' : '#jm-caption-wrap').scrollIntoView({ behavior: 'smooth', block: 'center' });
   });
   $('#job-modal').addEventListener('click', e => {
     if (e.target.id === 'job-modal' || e.target.id === 'jm-close') closeJobModal();

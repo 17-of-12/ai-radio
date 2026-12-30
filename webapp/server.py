@@ -33,6 +33,7 @@ import base64
 import csv
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -48,6 +49,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import add_artist
+import llm_compat
 import provision
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -63,6 +65,16 @@ LLM_API = os.environ.get('LLM_API', '').rstrip('/')
 LLM_MODEL = os.environ.get('LLM_MODEL', 'qwen4-35b-a3b')
 PORT = int(os.environ.get('PORT', '8310'))
 RADIO_HOST = os.environ.get('RADIO_HOST', '127.0.0.1')
+# Comma-separated IPs/CIDRs whose X-Forwarded-For header is trusted for the
+# login throttle. Loopback by default (reverse proxy on the same host);
+# never trust XFF from arbitrary peers.
+TRUSTED_PROXIES = os.environ.get('RADIO_TRUSTED_PROXIES', '127.0.0.1,::1')
+RADIO_ALLOW_OPEN = os.environ.get('RADIO_ALLOW_OPEN', '').strip().lower() in ('1', 'true', 'yes')
+MAX_MUSIC_QUEUE = int(os.environ.get('MAX_MUSIC_QUEUE', '25'))
+MAX_IMAGE_QUEUE = int(os.environ.get('MAX_IMAGE_QUEUE', '100'))
+MAX_CONCURRENT_REQUESTS = int(os.environ.get('MAX_CONCURRENT_REQUESTS', '64'))
+REQUEST_HEADER_TIMEOUT_S = int(os.environ.get('REQUEST_HEADER_TIMEOUT_S', '15'))
+BODY_READ_TIMEOUT_S = int(os.environ.get('BODY_READ_TIMEOUT_S', '15'))
 
 
 def _resolve_password():
@@ -87,7 +99,9 @@ def _resolve_password():
 
 PASSWORD = _resolve_password()
 SESSION_COOKIE = 'radio_session'
-SESSIONS = set()
+SESSION_TTL_S = 7 * 24 * 3600      # server-side expiry; matches the cookie Max-Age
+SESSIONS = {}                      # token -> issued-at unix time
+SESSIONS_LOCK = threading.Lock()
 
 # Login throttle: at most 5 failed logins per 60 s per IP — once an IP has
 # burned its quota inside the window, further attempts are rejected with 429
@@ -96,10 +110,12 @@ SESSIONS = set()
 LOGIN_FAILS = {}          # client ip -> [failure timestamps]
 LOGIN_MAX_FAILS = 5
 LOGIN_WINDOW_S = 60
+LOGIN_LOCK = threading.Lock()
 
 
 def _login_fails(ip):
-    """The IP's failure timestamps with the window pruned (empties are dropped)."""
+    """The IP's failure timestamps with the window pruned (empties are dropped).
+    Caller holds LOGIN_LOCK."""
     now = time.time()
     fails = [t for t in LOGIN_FAILS.get(ip, []) if now - t <= LOGIN_WINDOW_S]
     if fails:
@@ -111,23 +127,101 @@ def _login_fails(ip):
 
 def login_throttled(ip):
     """True when the IP already used its failure quota inside the window."""
-    return len(_login_fails(ip)) >= LOGIN_MAX_FAILS
+    with LOGIN_LOCK:
+        return len(_login_fails(ip)) >= LOGIN_MAX_FAILS
 
 
 def login_fail(ip):
-    if len(LOGIN_FAILS) > 10000:  # IP-spray guard: keep the dict bounded by
-        # evicting the OLDEST entries (a blanket clear() would reset the
-        # throttle for every IP that was still inside its window)
-        keep = 9000
-        for k in sorted(LOGIN_FAILS, key=lambda k: LOGIN_FAILS[k][0])[:len(LOGIN_FAILS) - keep]:
-            LOGIN_FAILS.pop(k, None)
-    fails = _login_fails(ip)
-    fails.append(time.time())
-    LOGIN_FAILS[ip] = fails  # write back: the pruned list above is a local copy
+    with LOGIN_LOCK:
+        if len(LOGIN_FAILS) > 10000:  # IP-spray guard: keep the dict bounded by
+            # evicting the OLDEST entries (a blanket clear() would reset the
+            # throttle for every IP that was still inside its window)
+            keep = 9000
+            for k in sorted(LOGIN_FAILS, key=lambda k: LOGIN_FAILS[k][0])[:len(LOGIN_FAILS) - keep]:
+                LOGIN_FAILS.pop(k, None)
+        fails = _login_fails(ip)
+        fails.append(time.time())
+        LOGIN_FAILS[ip] = fails  # write back: the pruned list above is a local copy
 
 
 def login_clear(ip):
-    LOGIN_FAILS.pop(ip, None)
+    with LOGIN_LOCK:
+        LOGIN_FAILS.pop(ip, None)
+
+
+def login_attempt(ip):
+    """Atomically check the quota and record one attempt. Returns False when
+    the IP is throttled. Successful logins call login_clear(), so net effect
+    is still 'at most 5 failed attempts per window'; recording before the
+    password comparison closes the concurrent-request bypass."""
+    with LOGIN_LOCK:
+        fails = _login_fails(ip)
+        if len(fails) >= LOGIN_MAX_FAILS:
+            return False
+        fails.append(time.time())
+        LOGIN_FAILS[ip] = fails
+        return True
+
+
+def trusted_proxy(ip):
+    """True when peer IP is in RADIO_TRUSTED_PROXIES (IP or CIDR list)."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if getattr(addr, 'ipv4_mapped', None) is not None:
+        addr = addr.ipv4_mapped
+    for part in (TRUSTED_PROXIES or '').split(','):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            if '/' in part:
+                net = ipaddress.ip_network(part, strict=False)
+                if net.version == addr.version and addr in net:
+                    return True
+            else:
+                paddr = ipaddress.ip_address(part)
+                if getattr(paddr, 'ipv4_mapped', None) is not None:
+                    paddr = paddr.ipv4_mapped
+                if paddr == addr:
+                    return True
+        except ValueError:
+            continue
+    return False
+
+
+def effective_client_ip(peer, x_forwarded_for=''):
+    """Client IP from X-Forwarded-For when the peer is a trusted proxy.
+
+    Appending proxies ($proxy_add_x_forwarded_for) keep any attacker-supplied
+    prefix and add the real client on the right, so walk the header from the
+    RIGHT and skip hops that are themselves trusted proxies; the first
+    untrusted address is the client. Falls back to the TCP peer."""
+    if not trusted_proxy(peer):
+        return peer
+    parts = [p.strip() for p in (x_forwarded_for or '').split(',') if p.strip()]
+    for entry in reversed(parts):
+        try:
+            addr = ipaddress.ip_address(entry)
+        except ValueError:
+            continue
+        if getattr(addr, 'ipv4_mapped', None) is not None:
+            addr = addr.ipv4_mapped
+        if trusted_proxy(str(addr)):
+            continue
+        return str(addr)
+    return peer
+
+
+def bind_security_error(host, password, allow_open=False):
+    """Non-loopback bind without a password is refused unless opted in."""
+    if host in ('127.0.0.1', 'localhost', '::1'):
+        return None
+    if password or allow_open:
+        return None
+    return (f'refusing to bind {host} with no password — set RADIO_PASSWORD/'
+            'RADIO_PASSWORD_FILE, bind 127.0.0.1, or set RADIO_ALLOW_OPEN=1')
 
 for d in (DATA, os.path.join(DATA, 'audio'), os.path.join(DATA, 'covers'),
           RADIO_DIR, os.path.join(RADIO_DIR, 'tracks'),
@@ -149,25 +243,77 @@ except OSError as _e:
 SESSIONS_FILE = os.path.join(DATA, 'sessions.json')
 
 
+SESSION_PBKDF2_ITERS = 120000
+
+
+def _pw_hash(password, salt_hex):
+    return hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'),
+                               bytes.fromhex(salt_hex), SESSION_PBKDF2_ITERS).hex()
+
+
 def sessions_load():
     """Sessions survive service restarts: the cookie is a 7-day token, so a
-    restart must not force every browser to log in again."""
+    restart must not force every browser to log in again. Changing the
+    configured password invalidates all existing tokens (salted PBKDF2 check).
+    Legacy files without the password verifier are discarded rather than
+    trusted — a one-time re-login after upgrading is the safe migration."""
     global SESSIONS
+    now = time.time()
     try:
         with open(SESSIONS_FILE) as f:
-            SESSIONS = set(json.load(f))
+            raw = json.load(f)
+        if not (isinstance(raw, dict) and isinstance(raw.get('tokens'), dict)
+                and raw.get('pw_salt') and raw.get('pw')):
+            SESSIONS = {}
+            return
+        try:
+            ok = secrets.compare_digest(_pw_hash(PASSWORD, str(raw['pw_salt'])),
+                                        str(raw['pw']))
+        except Exception:
+            ok = False
+        if not ok:
+            SESSIONS = {}
+            return
+        sess = {str(k): float(v) for k, v in raw['tokens'].items()}
+        SESSIONS = {k: v for k, v in sess.items() if now - v <= SESSION_TTL_S}
     except Exception:
-        SESSIONS = set()
+        SESSIONS = {}
 
 
 def sessions_save():
     try:
         tmp = SESSIONS_FILE + '.tmp'
-        with open(tmp, 'w') as f:
-            json.dump(sorted(SESSIONS), f)
+        with SESSIONS_LOCK:
+            snap = dict(SESSIONS)
+        salt = os.urandom(16).hex()
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            json.dump({'pw_salt': salt, 'pw': _pw_hash(PASSWORD, salt),
+                       'tokens': snap}, f)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
         os.replace(tmp, SESSIONS_FILE)
     except Exception:
         pass
+
+
+def session_valid(tok):
+    if not tok:
+        return False
+    with SESSIONS_LOCK:
+        issued = SESSIONS.get(tok)
+        if issued is None:
+            return False
+        if time.time() - issued > SESSION_TTL_S:
+            SESSIONS.pop(tok, None)
+            expired = True
+        else:
+            expired = False
+    if expired:
+        sessions_save()
+    return not expired
 
 
 sessions_load()
@@ -570,7 +716,8 @@ def lyrics_llm(a_name, b_name, lead, duration_sec, caption=''):
             {'role': 'user', 'content': json.dumps(info)},
         ],
     }
-    status, data = http_json('POST', LLM_API + '/v1/chat/completions', body, timeout=120)
+    status, data = llm_compat.post_json_with_400_fallback(
+        http_json, LLM_API + '/v1/chat/completions', body, timeout=120)
     if status != 200:
         raise RuntimeError(f'llm HTTP {status}')
     msg = json.loads(data)['choices'][0]['message']
@@ -587,6 +734,27 @@ JOBS_LOCK = threading.Lock()
 JOBS = {}
 JOBS_FILE = os.path.join(DATA, 'jobs.json')
 MUSIC_Q, IMAGE_Q = [], []
+
+
+def _active_count(kind):
+    with JOBS_LOCK:
+        return sum(1 for j in JOBS.values()
+                   if j.get('kind') == kind and j.get('status') in ('queued', 'rendering'))
+
+
+def music_queue_full():
+    return _active_count('music') >= MAX_MUSIC_QUEUE
+
+
+def image_queue_full():
+    with JOBS_LOCK:
+        n = 0
+        for j in JOBS.values():
+            if j.get('kind') == 'cover' and j.get('status') in ('queued', 'rendering'):
+                n += 1
+            elif j.get('kind') == 'music' and j.get('cover_status') in ('queued', 'rendering'):
+                n += 1
+    return n >= MAX_IMAGE_QUEUE
 
 # ----------------------------------------------------------- add artist -----
 # POST /api/artists/add used to run the whole 10-45 s MusicBrainz + CAA +
@@ -689,6 +857,11 @@ def jobs_save():
     tmp = JOBS_FILE + '.tmp'
     with open(tmp, 'w') as f:
         json.dump(JOBS, f, indent=1)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
     os.replace(tmp, JOBS_FILE)
 
 
@@ -741,7 +914,8 @@ def generate_title(job):
     try:
         if not LLM_API:
             raise RuntimeError('LLM backend not configured (set LLM_API)')
-        status, data = http_json('POST', LLM_API + '/v1/chat/completions', body, timeout=60)
+        status, data = llm_compat.post_json_with_400_fallback(
+            http_json, LLM_API + '/v1/chat/completions', body, timeout=60)
         if status != 200:
             raise RuntimeError(f'llm HTTP {status}')
         t = (json.loads(data)['choices'][0]['message'].get('content') or '').strip()
@@ -765,21 +939,27 @@ def generate_title(job):
 
 def _attribution_of(name):
     """Resolve a display credit to its sidecar attribution (links/about/members), or None.
-    Exact catalog/sidecar match first; a comma credit falls back to per-component
-    catalog records (the same tolerance the UI and the radio exporter use)."""
+    Exact catalog/sidecar match first, then a case-insensitive fallback (old jobs
+    may store 'macklemore' while the roster says 'Macklemore'); a comma credit
+    falls back to per-component catalog records (the same tolerance the UI and
+    the radio exporter use)."""
     if not name:
         return None
     by = {x['artist']: x for x in CATALOG['artists']}
-    rec = by.get(name)
+    fold = {k.casefold(): v for k, v in by.items()}
+    def lookup(n):
+        n = (n or '').strip()
+        return by.get(n) or fold.get(n.casefold())
+    rec = lookup(name)
     if rec and (rec.get('links') or rec.get('about') or rec.get('members')):
         return {'links': rec.get('links') or {}, 'about': rec.get('about') or '',
                 'members': rec.get('members') or []}
     if ',' in name:
         members = []
         for comp in (c.strip() for c in name.split(',')):
-            r = by.get(comp)
+            r = lookup(comp)
             if r and (r.get('links') or r.get('about')):
-                members.append({'name': comp, 'links': r.get('links') or {},
+                members.append({'name': r.get('artist') or comp, 'links': r.get('links') or {},
                                 'about': r.get('about') or ''})
         if members:
             return {'links': {}, 'about': '', 'members': members}
@@ -1042,8 +1222,9 @@ def http_json(method, url, body=None, headers=None, timeout=60, conn_hook=None):
 def host_reachable(url, timeout=4):
     """Quick TCP check — used to fail fast when a backend host is offline."""
     u = urllib.parse.urlsplit(url)
+    default_port = 443 if u.scheme == 'https' else 80
     try:
-        with socket.create_connection((u.hostname, u.port or 80), timeout=timeout):
+        with socket.create_connection((u.hostname, u.port or default_port), timeout=timeout):
             return True
     except OSError:
         return False
@@ -1424,7 +1605,10 @@ def comfy_upload(path):
                  f'\r\n--{boundary}--\r\n'.encode())
     body = b''.join(parts)
     u = urllib.parse.urlsplit(IMAGE_API)
-    conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=120)
+    if u.scheme == 'https':
+        conn = http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=120)
+    else:
+        conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=120)
     conn.request('POST', '/upload/image', body,
                  {'Content-Type': f'multipart/form-data; boundary={boundary}'})
     r = conn.getresponse()
@@ -1558,7 +1742,8 @@ def cover_prompt_llm(a_name, b_name):
         'messages': [{'role': 'system', 'content': COVER_SYSTEM},
                      {'role': 'user', 'content': content}],
     }
-    status, data = http_json('POST', LLM_API + '/v1/chat/completions', body, timeout=180)
+    status, data = llm_compat.post_json_with_400_fallback(
+        http_json, LLM_API + '/v1/chat/completions', body, timeout=180)
     if status != 200:
         raise RuntimeError(f'llm HTTP {status}')
     text = (json.loads(data)['choices'][0]['message'].get('content') or '').strip()
@@ -1584,14 +1769,20 @@ def mashup_cover_thread(jid):
                 prompt = cover_prompt_llm(a, b)
             except Exception:
                 prompt = COVER_PROMPT
+        cover_seed = int(job.get('cover_seed', job.get('seed', 42)))
         png, _pid = comfy_generate_cover(slug(a), slug(b), prompt,
-                                         int(job.get('seed', 42)), int(job.get('cover_steps', 16)))
+                                         cover_seed, int(job.get('cover_steps', 16)))
         path = os.path.join(DATA, 'covers', jid + '.png')
         with open(path, 'wb') as f:
             f.write(png)
         job_update(jid, cover_status='done', cover_url=f'/api/covers/{jid}.png?v={int(time.time())}',
                    cover_wall_s=round(time.time() - t0, 1), cover_bytes=len(png), cover_prompt_used=prompt)
         archive_job(jid)
+        try:
+            if jid in radio_playlist_load():
+                radio_schedule_export([jid])
+        except Exception:
+            pass
     except Exception as e:
         job_update(jid, cover_status='failed', cover_error=f'{type(e).__name__}: {e}'[:300])
 
@@ -1630,9 +1821,17 @@ class BodyRejected(Exception):
 
 class Handler(BaseHTTPRequestHandler):
     server_version = 'ai-radio/1.0'
+    timeout = 30                    # per-socket read/write timeout (slowloris guard)
+    CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+           "img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; "
+           "connect-src 'self'; object-src 'none'; base-uri 'self'; "
+           "frame-ancestors 'self'; form-action 'self'")
 
     def log_message(self, fmt, *args):
         pass
+
+    def version_string(self):
+        return self.server_version     # do not advertise the Python version
 
     # -- search-engine hygiene: the desk, its API and the exported player are
     # private; every response says so (meta tags alone miss JSON, mp3 and
@@ -1641,10 +1840,55 @@ class Handler(BaseHTTPRequestHandler):
         self._last_status = code
         super().send_response(code, message)
 
+    def send_response_only(self, code, message=None):
+        self._last_status = code
+        super().send_response_only(code, message)
+
+    def _cancel_read_timer(self):
+        t = getattr(self, '_read_timer', None)
+        if t is not None:
+            t.cancel()
+            self._read_timer = None
+
+    def _abort_slow_read(self):
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self.connection.close()
+        except OSError:
+            pass
+
+    def handle_one_request(self):
+        # absolute deadline for reading the request line + headers; a client
+        # dribbling bytes can no longer hold a concurrency slot forever
+        self._read_timer = threading.Timer(REQUEST_HEADER_TIMEOUT_S, self._abort_slow_read)
+        self._read_timer.daemon = True
+        self._read_timer.start()
+        try:
+            super().handle_one_request()
+        finally:
+            self._cancel_read_timer()
+
+    def parse_request(self):
+        try:
+            return super().parse_request()
+        finally:
+            self._cancel_read_timer()   # headers parsed: response work is not timed here
+
     def end_headers(self):
         if getattr(self, '_last_status', 200) != 100:
             self.send_header('X-Robots-Tag', 'noindex, nofollow')
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('Referrer-Policy', 'same-origin')
+            self.send_header('X-Frame-Options', 'SAMEORIGIN')
+            self.send_header('Content-Security-Policy', self.CSP)
         super().end_headers()
+
+    def _client_ip(self):
+        return effective_client_ip(self.client_address[0],
+                                   self.headers.get('X-Forwarded-For', ''))
 
     # -- helpers
     MAX_BODY_BYTES = 1024 * 1024  # 1 MiB — /api/login is pre-auth, so the
@@ -1665,14 +1909,25 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, obj, code=200):
         self._send(code, json.dumps(obj))
 
-    def _authed(self):
-        if not PASSWORD:
-            return True
+    def _cookie_value(self):
         cookie = self.headers.get('Cookie', '')
         for part in cookie.split(';'):
             if part.strip().startswith(SESSION_COOKIE + '='):
-                return part.strip().split('=', 1)[1] in SESSIONS
-        return False
+                return part.strip().split('=', 1)[1]
+        return ''
+
+    def _authed(self):
+        if not PASSWORD:
+            return True
+        return session_valid(self._cookie_value())
+
+    def _cookie_flags(self):
+        # HTTPS is normally terminated at the trusted reverse proxy; honour
+        # its forwarded scheme only when the peer is a trusted proxy.
+        if not trusted_proxy(self.client_address[0]):
+            return ''
+        proto = (self.headers.get('X-Forwarded-Proto') or '').split(',')[0].strip().lower()
+        return '; Secure' if proto == 'https' else ''
 
     def _body(self):
         raw = self.headers.get('Content-Length')
@@ -1694,8 +1949,18 @@ class Handler(BaseHTTPRequestHandler):
             raise BodyRejected()
         if not n:
             return {}
+        timer = threading.Timer(BODY_READ_TIMEOUT_S, self._abort_slow_read)
+        timer.daemon = True
+        timer.start()
         try:
-            return json.loads(self.rfile.read(n).decode())
+            raw_body = self.rfile.read(n)
+        except OSError:
+            self.close_connection = True
+            raise BodyRejected()
+        finally:
+            timer.cancel()
+        try:
+            return json.loads(raw_body.decode())
         except (ValueError, UnicodeDecodeError):
             self._json({'error': 'body must be JSON'}, 400)
             raise BodyRejected()
@@ -1748,22 +2013,29 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
-        with open(path, 'rb') as f:
-            f.seek(start)
-            data = f.read(end - start + 1)
+        length = end - start + 1
         self.send_response(code)
         self.send_header('Content-Type', ctype)
         self.send_header('Accept-Ranges', 'bytes')
         if code == 206:  # Content-Range marks a PARTIAL response only
             self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
-        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Content-Length', str(length))
         if download_name:
             self.send_header('Content-Disposition', f'attachment; filename="{download_name}"')
         if cache:
             self.send_header('Cache-Control', cache)
         self.end_headers()
-        if self.command != 'HEAD':
-            self.wfile.write(data)
+        if self.command == 'HEAD':
+            return  # headers only: never read the whole file for a HEAD probe
+        with open(path, 'rb') as f:
+            f.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = f.read(min(65536, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
 
     # -- GET
     def do_GET(self):
@@ -1779,12 +2051,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(204, b'', 'image/x-icon')
         # The login surface must be reachable unauthenticated, or first-time
         # visitors get a 401 JSON instead of the login page (fixed 2026-12-19).
-        if p in ('/', '/index.html', '/app.js', '/style.css', '/radio-inline.css'):
+        if p in ('/', '/index.html', '/app.js', '/style.css', '/radio-inline.css',
+                 '/bootstrap.js', '/radio-validate.js'):
             name = 'index.html' if p == '/' else p[1:]
             full = os.path.join(HERE, 'static', name)
             if os.path.isfile(full):
                 ctype = {'index.html': 'text/html; charset=utf-8',
                          'app.js': 'application/javascript',
+                         'bootstrap.js': 'application/javascript',
+                         'radio-validate.js': 'application/javascript',
                          'style.css': 'text/css',
                          'radio-inline.css': 'text/css; charset=utf-8'}[name]
                 return self._file(full, ctype, cache='no-cache')
@@ -1827,8 +2102,10 @@ class Handler(BaseHTTPRequestHandler):
         if p == '/api/library':
             # The finished-music set: the Library tab's and the add-picker's
             # source of truth (not /api/jobs, whose 200-newest window drops old
-            # published ids). Read-only, no private fields (lyrics/caption/
-            # prompt/cover_prompt never leave the server for this view).
+            # published ids). Read-only; omits prompt/cover_prompt/label-style
+            # private fields, and does not duplicate caption/lyrics here
+            # (the public player's radio-info.json intentionally publishes
+            # caption/lyrics; see export_radio.py).
             with JOBS_LOCK:
                 done = [j for j in JOBS.values()
                         if j.get('kind') == 'music' and j.get('status') == 'done']
@@ -1866,8 +2143,12 @@ class Handler(BaseHTTPRequestHandler):
             refresh_art()
             name = urllib.parse.unquote(p[len('/api/artist/'):])
             rec = next((a for a in CATALOG['artists'] if a['artist'] == name), None)
+            if rec is None:
+                rec = next((a for a in CATALOG['artists']
+                            if a['artist'].lower() == name.lower()), None)
             if not rec:
                 return self._json({'error': 'unknown artist'}, 404)
+            name = rec['artist']
             tracks = [t for t in CATALOG['tracks'] if t['artist'] == name]
             # every crossing for this artist — anchor OR partner — best overlap first
             mine = [q for q in CATALOG['pairings'] if name in (q['anchor'], q['partner'])]
@@ -1895,7 +2176,10 @@ class Handler(BaseHTTPRequestHandler):
         if p == '/api/pairings':
             qs = urllib.parse.parse_qs(u.query)
             mode = qs.get('mode', ['all'])[0]
-            limit = min(int(qs.get('limit', ['40'])[0]), 200)
+            try:
+                limit = max(1, min(int(qs.get('limit', ['40'])[0]), 200))
+            except (TypeError, ValueError):
+                return self._json({'error': 'limit must be an integer'}, 400)
             artist = qs.get('artist', [''])[0]
             if artist:
                 # artist-centric: every pairing where the artist is anchor OR partner
@@ -1926,25 +2210,31 @@ class Handler(BaseHTTPRequestHandler):
                     mp3 = ensure_mp3(jid)
                 except Exception as e:
                     return self._json({'error': f'mp3 encode failed: {e}'}, 500)
-                return self._file(mp3, 'audio/mpeg', download_name=download_filename(JOBS.get(jid) or {}, 'mp3'), cache='public, max-age=86400')
-            return self._file(wav, 'audio/wav', download_name=download_filename(JOBS.get(jid) or {}, 'wav'), cache='public, max-age=86400')
+                return self._file(mp3, 'audio/mpeg', download_name=download_filename(JOBS.get(jid) or {}, 'mp3'), cache='private, max-age=86400')
+            return self._file(wav, 'audio/wav', download_name=download_filename(JOBS.get(jid) or {}, 'wav'), cache='private, max-age=86400')
         if p.startswith('/api/covers/'):
             jid = os.path.basename(p)[:-4]
             return self._file(os.path.join(DATA, 'covers', jid + '.png'), 'image/png',
-                              download_name=f'{jid}.png', cache='public, max-age=86400')
+                              download_name=download_filename({'id': 'cover', 'title': jid}, 'png'),
+                              cache='private, max-age=86400')
         if p == '/api/jobs' or p.startswith('/api/jobs/'):
-            with JOBS_LOCK:
-                jobs = sorted(JOBS.values(), key=lambda j: -j['created'])[:200]
             if p.startswith('/api/jobs/'):
                 jid = p[len('/api/jobs/'):]
                 j = JOBS.get(jid)
                 return self._json(j or {'error': 'not found'}, 200 if j else 404)
-            return self._json(jobs)
+            with JOBS_LOCK:
+                all_jobs = sorted(JOBS.values(), key=lambda j: -j['created'])
+            qs = urllib.parse.parse_qs(u.query)
+            if qs.get('meta', [''])[0] in ('1', 'true', 'yes'):
+                total = len(all_jobs)
+                return self._json({'jobs': all_jobs[:200], 'total': total,
+                                   'hidden': max(0, total - 200)})
+            return self._json(all_jobs[:200])
         if p == '/art' or p.startswith('/art/'):
             fn = os.path.basename(p)
             full = os.path.join(REPO, 'art', fn)
             if fn.endswith('.jpg') and os.path.isfile(full):
-                return self._file(full, 'image/jpeg', cache='public, max-age=604800')
+                return self._file(full, 'image/jpeg', cache='private, max-age=604800')
             return self._json({'error': 'not found'}, 404)
         return self._json({'error': 'not found'}, 404)
 
@@ -1953,6 +2243,7 @@ class Handler(BaseHTTPRequestHandler):
         '.js': 'application/javascript',
         '.css': 'text/css',
         '.json': 'application/json',
+        '.webmanifest': 'application/manifest+json',
         '.png': 'image/png',
         '.jpg': 'image/jpeg',
         '.svg': 'image/svg+xml',
@@ -1981,6 +2272,8 @@ class Handler(BaseHTTPRequestHandler):
             full = os.path.join(root, 'index.html')
         if not os.path.isfile(full):
             return self._json({'error': 'not found'}, 404)
+        if os.path.basename(full) == 'test-player-info.js':
+            return self._json({'error': 'not found'}, 404)
         ext = os.path.splitext(full)[1].lower()
         ct = self.RADIO_CT.get(ext)
         if ct is None:
@@ -2002,23 +2295,36 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         p = urllib.parse.urlsplit(self.path).path
         if p == '/api/login':
-            ip = self.client_address[0]
-            if login_throttled(ip):
+            ip = self._client_ip()
+            if not login_attempt(ip):
                 return self._json({'error': 'too many attempts'}, 429)
             try:
-                pw = self._body().get('password', '')
+                body = self._body()
+                pw = body.get('password', '') if isinstance(body, dict) else ''
             except BodyRejected:
                 return
-            if PASSWORD and secrets.compare_digest(pw, PASSWORD):
+            if not isinstance(pw, str):
+                pw = ''
+            # compare UTF-8 bytes: str compare_digest raises TypeError on
+            # non-ASCII input and on non-string JSON values
+            if PASSWORD and secrets.compare_digest(pw.encode('utf-8'), PASSWORD.encode('utf-8')):
                 login_clear(ip)
                 tok = secrets.token_hex(16)
-                SESSIONS.add(tok)
+                with SESSIONS_LOCK:
+                    SESSIONS[tok] = time.time()
                 sessions_save()
-                return self._send(200, '{}', extra={'Set-Cookie': f'{SESSION_COOKIE}={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800'})
+                return self._send(200, '{}', extra={'Set-Cookie': f'{SESSION_COOKIE}={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_S}{self._cookie_flags()}'})
             if not PASSWORD:
+                login_clear(ip)
                 return self._json({'ok': True})
-            login_fail(ip)
             return self._json({'error': 'bad password'}, 401)
+        if p == '/api/logout':
+            tok = self._cookie_value()
+            if tok:
+                with SESSIONS_LOCK:
+                    SESSIONS.pop(tok, None)
+                sessions_save()
+            return self._send(200, '{}', extra={'Set-Cookie': f'{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{self._cookie_flags()}'})
         if not self._authed():
             return self._json({'error': 'auth required'}, 401)
         try:
@@ -2034,19 +2340,29 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({'ok': True})
         if p == '/api/radio/publish':
             jid = (body.get('id') or '').strip()
+            if not jid:
+                return self._json({'error': 'id required'}, 400)
+            action = str(body.get('action') or '').strip().lower()
+            if action not in ('', 'add', 'remove'):
+                return self._json({'error': 'action must be add or remove'}, 400)
+            changed = False
             with RADIO_LOCK:
                 ids = radio_playlist_load()
-                if jid in ids:
-                    ids.remove(jid)
-                    kept = radio_playlist_save(ids)
-                else:
+                if action == 'add' or (action == '' and jid not in ids):
                     job = JOBS.get(jid)
                     if not job or job.get('kind') != 'music' or job.get('status') != 'done':
                         return self._json({'error': 'job is not a finished music job'}, 400)
-                    ids.append(jid)
-                    kept = radio_playlist_save(ids)
-            radio_schedule_export([jid])
-            return self._json({'ok': True, 'ids': kept})
+                    if jid not in ids:
+                        ids.append(jid)
+                        changed = True
+                elif action == 'remove' or (action == '' and jid in ids):
+                    if jid in ids:
+                        ids.remove(jid)
+                        changed = True
+                kept = radio_playlist_save(ids) if changed else ids
+            if changed:
+                radio_schedule_export([jid])
+            return self._json({'ok': True, 'ids': kept, 'changed': changed, 'action': action or 'toggle'})
         if p == '/api/radio/order':
             new_ids = body.get('ids')
             if not isinstance(new_ids, list):
@@ -2072,12 +2388,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({'lyrics': text, 'source': 'llm', 'model': model})
             except Exception as e:
                 return self._json({'lyrics': lyrics_draft(a, b, lead), 'source': 'draft', 'error': str(e)})
-        if p.startswith('/api/jobs/') and p.endswith('/cover'):
+        if p.startswith('/api/jobs/') and p.endswith('/cover') and p != '/api/jobs/cover':
             jid = p[len('/api/jobs/'):-len('/cover')]
             job = JOBS.get(jid)
             if not job or job.get('kind') != 'music' or not job.get('a') or not job.get('b'):
                 return self._json({'error': 'not found'}, 404)
-            job_update(jid, cover_status='queued', cover_error=None)
+            if job.get('cover_status') in ('queued', 'rendering'):
+                return self._json({'error': 'cover is already being drawn'}, 409)
+            if image_queue_full():
+                return self._json({'error': f'cover queue full ({MAX_IMAGE_QUEUE} active) — wait for a cover to finish'}, 429)
+            job_update(jid, cover_status='queued', cover_error=None,
+                       cover_seed=secrets.randbelow(1000000))
             threading.Thread(target=mashup_cover_thread, args=(jid,), daemon=True).start()
             return self._json({'ok': True})
         if p == '/api/artists/add':
@@ -2123,11 +2444,16 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=_add_artist_thread, args=(rec, name, hint), daemon=True).start()
             return self._json({'ok': True, 'id': rec['id'], 'name': name})
         if p == '/api/jobs/music':
+            if music_queue_full():
+                return self._json({'error': f'music queue full ({MAX_MUSIC_QUEUE} active) — wait for a render to finish'}, 429)
             caption = (body.get('caption') or '').strip()
             if not caption:
                 return self._json({'error': 'caption required'}, 400)
-            dur = body.get('duration_sec', 200)
-            if not (15 <= float(dur) <= 600):
+            try:
+                dur = float(body.get('duration_sec', 200))
+            except (TypeError, ValueError):
+                return self._json({'error': 'duration_sec must be a number 15-600'}, 400)
+            if not (15 <= dur <= 600):
                 return self._json({'error': 'duration_sec must be 15-600'}, 400)
             try:
                 steps = int(body.get('steps', 15))
@@ -2135,9 +2461,13 @@ class Handler(BaseHTTPRequestHandler):
                 steps = 0
             if not (1 <= steps <= 60):
                 return self._json({'error': 'steps must be 1-60'}, 400)
+            try:
+                seed = int(body.get('seed', 42))
+            except (TypeError, ValueError):
+                return self._json({'error': 'seed must be an integer'}, 400)
             jid = job_new('music', {
                 'caption': caption, 'lyrics': body.get('lyrics') or '',
-                'duration_sec': float(dur), 'seed': int(body.get('seed', 42)),
+                'duration_sec': dur, 'seed': seed,
                 'steps': steps,
                 'label': body.get('label', '')[:80], 'a': body.get('a', ''), 'b': body.get('b', ''),
                 'lead': body.get('lead', '')})
@@ -2189,16 +2519,73 @@ class Handler(BaseHTTPRequestHandler):
                     radio_schedule_export([jid])
             return self._json({'ok': True})
         if p == '/api/jobs/cover':
+            if image_queue_full():
+                return self._json({'error': f'cover queue full ({MAX_IMAGE_QUEUE} active) — wait for a cover to finish'}, 429)
             a_slug, b_slug = body.get('a_slug', ''), body.get('b_slug', '')
             if not a_slug or not b_slug:
                 return self._json({'error': 'a_slug and b_slug required'}, 400)
+            try:
+                cseed = int(body.get('seed', 42))
+                csteps = int(body.get('steps', 16))
+            except (TypeError, ValueError):
+                return self._json({'error': 'seed and steps must be integers'}, 400)
+            if not (1 <= csteps <= 60):
+                return self._json({'error': 'steps must be 1-60'}, 400)
             jid = job_new('cover', {
                 'a_slug': a_slug, 'b_slug': b_slug,
                 'prompt': (body.get('prompt') or COVER_PROMPT)[:600],
-                'seed': int(body.get('seed', 42)), 'steps': int(body.get('steps', 16))})
+                'seed': cseed, 'steps': csteps})
             IMAGE_Q.append(jid)
             return self._json({'job_id': jid})
         return self._json({'error': 'not found'}, 404)
+
+
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """Threaded HTTP server with a hard concurrency cap: saturation returns a
+    quick 503 instead of spawning unbounded threads/files."""
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 128
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._slots = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.settimeout(5)
+                body = b'server busy\n'
+                request.sendall(b'HTTP/1.0 503 Service Unavailable\r\n'
+                                b'Content-Type: text/plain\r\n'
+                                b'X-Robots-Tag: noindex, nofollow\r\n'
+                                b'X-Content-Type-Options: nosniff\r\n'
+                                b'Content-Length: ' + str(len(body)).encode() + b'\r\n'
+                                b'Connection: close\r\n\r\n' + body)
+            except OSError:
+                pass
+            try:
+                self.shutdown_request(request)
+            except OSError:
+                pass
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            # thread start failed: release the slot and close the socket so a
+            # transient exhaustion cannot permanently shrink capacity
+            self._slots.release()
+            try:
+                self.shutdown_request(request)
+            except OSError:
+                pass
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 def main():
@@ -2211,19 +2598,28 @@ def main():
     threading.Thread(target=image_worker, daemon=True).start()
     threading.Thread(target=archive_backfill, daemon=True).start()
     # backfill: done music jobs from before covers-at-mashup-time get theirs now
-    for j in list(JOBS.values()):
-        if (j.get('kind') == 'music' and j.get('status') == 'done' and j.get('a') and j.get('b')
-                and not j.get('cover_status')):
-            threading.Thread(target=mashup_cover_thread, args=(j['id'],), daemon=True).start()
-    srv = ThreadingHTTPServer((RADIO_HOST, PORT), Handler)
+    # (sequential: the image backend is single-slot, never spawn N LLM/Comfy threads)
+    coverless = [j['id'] for j in list(JOBS.values())
+                 if (j.get('kind') == 'music' and j.get('status') == 'done'
+                     and j.get('a') and j.get('b') and not j.get('cover_status'))]
+    if coverless:
+        def _cover_backfill():
+            for cid in coverless:
+                try:
+                    mashup_cover_thread(cid)
+                except Exception:
+                    pass
+        threading.Thread(target=_cover_backfill, daemon=True).start()
+    err = bind_security_error(RADIO_HOST, PASSWORD, RADIO_ALLOW_OPEN)
+    if err:
+        print('ERROR: ' + err, flush=True)
+        return
+    srv = BoundedThreadingHTTPServer((RADIO_HOST, PORT), Handler)
     # First-run provisioning resumes on boot ONLY when a run was in flight
     # (crash/restart mid-run); otherwise it is user-triggered from the UI.
     if provision.load_status(DATA).get('running'):
         provision.start(DATA, REPO, LLM_API, LLM_MODEL)
         print('setup: resuming first-run provisioning (a run was in flight)', flush=True)
-    if RADIO_HOST not in ('127.0.0.1', 'localhost', '::1') and not PASSWORD:
-        print(f'WARNING: binding {RADIO_HOST} with no password — '
-              'set RADIO_PASSWORD or bind 127.0.0.1', flush=True)
     print(f'ai-radio fusion desk on http://{RADIO_HOST}:{PORT} '
           f'(music={MUSIC_API or "not configured"} image={IMAGE_API or "not configured"} '
           f'llm={LLM_API or "not configured"})', flush=True)

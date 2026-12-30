@@ -85,7 +85,7 @@ EXCLUDE_FILES = {
     'webapp/radio/radio-info.json', # player export output
 }
 # Basename patterns (root-level scrape tables; nothing else matches them)
-EXCLUDE_PATTERNS = ('*.log', '*.rows.json', '*.jpeg',
+EXCLUDE_PATTERNS = ('*.log', '*.rows.json', '*.jpeg', 'DEPLOY-*.md',
                     'artist_genres.*', 'genre_counts.*')
 ROOT_SCREENSHOTS = ('fusion-*.png', 'roster-tab.png', 'radio-login-verified.png')
 
@@ -124,6 +124,7 @@ __pycache__/
 *.pyc
 *.env
 DEPLOY.md
+DEPLOY-*.md
 release/
 """
 

@@ -100,6 +100,23 @@ visualizer, playlist and music. The Python app and model servers can stay on you
 The captions and lyrics go into both `radio-info.json` and the MP3 tags, so check them before
 publishing.
 
+The player also ships a web app manifest (`manifest.webmanifest` with 192/512 icons), so
+listeners can install it from a Chromium or iOS browser ("Add to Home Screen"). There is
+deliberately no service worker and no offline cache: every load fetches the live playlist
+and assets, so deploys never leave anyone stuck on a stale cached build. Serve
+`.webmanifest` as `application/manifest+json` if your static host does not already (the
+built-in desk server does). Installability needs HTTPS, and with `RADIO_PUBLIC=0` the
+installed app has no login form — keep `/radio/` public if you want listeners to install
+it.
+
+**Upgrading a running install:** keep your live state outside the code checkout or back it up
+before replacing it — `DATA_DIR` (jobs, covers, playlist order), `CATALOG_DIR` (`fusion/` and
+`art/`, which the desk's Add-a-band and metadata backfill write to), `ARCHIVE_DIR`, and the
+exported tracks/covers under `RADIO_DIR`. A GitHub release snapshot is a fresh single commit,
+not a continuation of your local history, so do not `git pull` over a live install and never
+overwrite `fusion/` or `art/` with the example catalog from the repo. Copy only the code and
+keep the data directories intact.
+
 <details>
 <summary>Server settings and file locations</summary>
 
@@ -113,6 +130,10 @@ default to empty. The default `LLM_MODEL` is `qwen4-35b-a3b`.
 | `RADIO_PASSWORD_FILE` | Unset | Read the app password from a file. |
 | `RADIO_PASSWORD` | Unset | Set the password directly. Takes precedence over the file. |
 | `RADIO_PUBLIC` | `1` | Serve `/radio/` without a login, even when the app has a password. Set to `0` to apply the same login to the player. |
+| `RADIO_TRUSTED_PROXIES` | `127.0.0.1,::1` | Comma-separated proxy IPs/CIDRs whose `X-Forwarded-For` is trusted for the login throttle and `Secure` cookie flag. Set this to your reverse proxy's address when it is on another host (e.g. `192.168.4.10`); the client is taken as the rightmost untrusted hop. |
+| `RADIO_ALLOW_OPEN` | Unset | Refuses to bind a non-loopback address with no password unless this is set to `1`. |
+| `MAX_MUSIC_QUEUE` / `MAX_IMAGE_QUEUE` | `25` / `100` | Maximum active (queued + rendering) jobs per backend; extra submissions get HTTP 429. |
+| `MAX_CONCURRENT_REQUESTS` | `64` | Concurrent request handler cap (503 when saturated); request headers/body reads have 15 s deadlines. |
 | `DATA_DIR` | `webapp/data` | Jobs, audio, covers and playlist order. |
 | `CATALOG_DIR` | Repository root | Parent directory of `fusion/` and `art/`. |
 | `ARCHIVE_DIR` | `~/.local/share/ai-radio/library` | Backup copies of tracks, kept even after you delete a job. |

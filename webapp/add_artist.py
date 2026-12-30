@@ -33,6 +33,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import llm_compat
+
 # MusicBrainz answers 503 for branded UAs from this host (see fetch_genres.py);
 # a browser UA is accepted. Cover Art Archive / iTunes accept the project UA.
 MB_UA = ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
@@ -378,6 +380,12 @@ def fetch_cover_itunes(name, tracks, dest):
             if not art:
                 continue
             big = re.sub(r'\d+x\d+bb', '600x600bb', art)
+            # URL comes from a third-party API response: only fetch Apple's
+            # artwork CDN over HTTPS, never an arbitrary or redirected host
+            pu = urllib.parse.urlparse(big)
+            host = (pu.hostname or '').lower()
+            if pu.scheme != 'https' or not (host == 'mzstatic.com' or host.endswith('.mzstatic.com')):
+                continue
             try:
                 data = _get(big)
             except Exception:
@@ -404,14 +412,13 @@ def caption_llm(name, genres, tags, hint, llm_api, llm_model):
                          {'role': 'user', 'content': json.dumps(info)}]}
     last = ''
     for _ in range(3):
-        req = urllib.request.Request(llm_api.rstrip('/') + '/v1/chat/completions',
-                                     data=json.dumps(body).encode(),
-                                     headers={'Content-Type': 'application/json'})
         try:
-            with urllib.request.urlopen(req, timeout=120) as r:
-                d = json.loads(r.read())
+            status, d = llm_compat.post_chat_urllib(
+                llm_api.rstrip('/') + '/v1/chat/completions', body, timeout=120)
         except Exception as e:
             raise AddError(f'caption LLM unavailable: {e}')
+        if status != 200:
+            raise AddError(f'caption LLM HTTP {status}')
         text = (d['choices'][0]['message'].get('content') or '').strip()
         text = ' '.join(text.split())
         if text.startswith('```'):

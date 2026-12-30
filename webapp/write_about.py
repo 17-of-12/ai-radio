@@ -30,6 +30,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import add_artist
+import llm_compat
 from add_artist import read_jsonl, read_meta, write_meta
 
 ABOUT_SYSTEM = (
@@ -56,11 +57,10 @@ def llm_about(info, llm_api, llm_model, instruction=''):
             {'role': 'user', 'content': json.dumps(info, ensure_ascii=False)},
         ],
     }
-    req = urllib.request.Request(llm_api.rstrip('/') + '/v1/chat/completions',
-                                 data=json.dumps(body).encode(),
-                                 headers={'Content-Type': 'application/json'})
-    with urllib.request.urlopen(req, timeout=120) as r:
-        d = json.loads(r.read())
+    status, d = llm_compat.post_chat_urllib(
+        llm_api.rstrip('/') + '/v1/chat/completions', body, timeout=120)
+    if status != 200:
+        raise RuntimeError(f'llm HTTP {status}')
     text = (d['choices'][0]['message'].get('content') or '').strip()
     text = ' '.join(text.split())
     if text.startswith('```'):

@@ -21,4 +21,5 @@ __pycache__/
 *.pyc
 *.env
 DEPLOY.md
+DEPLOY-*.md
 release/

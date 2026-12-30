@@ -37,6 +37,7 @@ Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
     <span id="header-jobs"></span>
     <button id="add-chip" type="button" class="add-chip hidden" aria-live="polite"></button>
     <span id="setup-bar" class="setup-bar hidden"><div class="pbar setup-pbar"><div class="pbar-fill" id="setup-bar-fill"></div></div></span>
+    <button id="logout-btn" type="button" class="small hidden" title="clear the session on this browser">log out</button>
   </div>
 </header>
 
@@ -128,6 +129,7 @@ Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
               <label for="lyrics">Lyrics</label>
               <span id="vocals-note" class="fx-vocals"></span>
               <span id="lyrics-count" class="fx-count muted small"></span>
+              <button type="button" id="lyrics-expand" class="fx-ghost" title="open the lyrics in a large editor">Expand</button>
               <button type="button" id="lyrics-btn" class="fx-ghost" title="write original lyrics with qwen4 (local) from the two artists' traits">Write lyrics</button>
             </div>
             <p class="fx-help">Section tags assign the singers: <code>[Chorus - Female Lead with Male Baritone]</code>. Write every chorus out in full — the model sings only what is written. Empty = instrumental.</p>
@@ -220,6 +222,7 @@ Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
       <span class="muted">One render at a time per backend (both GPUs are single-slot). Long renders are normal: a 3-minute song takes ~5-9 min.</span>
       <span class="muted small">auto-refreshes</span>
     </div>
+    <div id="job-history-note" class="muted small job-history-note hidden"></div>
     <div id="job-list" class="job-list"></div>
   </section>
 
@@ -316,9 +319,9 @@ Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
       <div id="notice" role="status" hidden></div>
     </section>
     <section class="transport" aria-label="Playback">
-      <div class="current" aria-live="polite" aria-atomic="true">
+      <div class="current">
         <img id="art" src="/radio/assets/reactor.jpg" alt="">
-        <div class="copy"><strong id="song">AI Fusion Radio</strong><span id="byline">17 of 12</span></div>
+        <div class="copy"><strong id="song" aria-live="polite" aria-atomic="true">AI Fusion Radio</strong><span id="byline" aria-live="polite" aria-atomic="true">17 of 12</span></div>
       </div>
       <div class="controls">
         <button class="prev" aria-label="Previous track" title="Previous track"><svg class="icon"><use href="#i-prev"/></svg></button>
@@ -393,13 +396,25 @@ Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
     <div id="picker-rows" class="lib-rows"></div>
   </div>
 </div>
+<dialog id="lyrics-dialog" class="lyrics-dialog" aria-label="Lyrics editor">
+  <div class="lyrics-dialog-head">
+    <h2>Lyrics</h2>
+    <span id="lyrics-dialog-count" class="muted small"></span>
+    <button type="button" id="lyrics-dialog-x" class="small lyrics-dialog-x" aria-label="Close lyrics editor" title="Close (Esc)">&times;</button>
+    <button type="button" id="lyrics-dialog-close" class="small primary">Done</button>
+  </div>
+  <p class="fx-help">Section tags assign the singers: <code>[Chorus - Female Lead with Male Baritone]</code>. Write every chorus out in full — the model sings only what is written. Empty = instrumental.</p>
+  <textarea id="lyrics-dialog-input" rows="22" spellcheck="false" placeholder="press Write lyrics or type your own — empty means instrumental"></textarea>
+  <div id="lyrics-dialog-hint" class="muted small"></div>
+</dialog>
 <div id="toast" class="toast hidden"></div>
 <!-- Radio tab: the player runs inline in #radio-root. Its own assets come from
      /radio/ (served from RADIO_DIR); app.js drives nothing here directly. -->
-<script>window.RADIO_INLINE = true; window.RADIO_BASE = '/radio/'; window.RADIO_DESK = true;</script>
+<script src="/bootstrap.js"></script>
 <script src="/radio/playlist.js"></script>
 <script src="/radio/assets/radio.js"></script>
-<script src="/radio/player-info.js?v=8"></script>
+<script src="/radio/player-info.js?v=11"></script>
+<script src="/radio-validate.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>
