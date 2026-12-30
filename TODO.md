@@ -104,7 +104,7 @@ Exposure/planning rules live in [AGENTS.md](AGENTS.md).
   into a small testable JS helper loaded by the desk, and add Node tests proving forged,
   duplicate, wrong-length and valid permutations are handled.
 
-- [ ] **Second-pass review and release.** Re-run master-architect + reviewer + adversarial
+- [x] **Second-pass review and release.** Re-run master-architect + reviewer + adversarial
   security peers over the final change set, fix findings, publish the release PR to GitHub,
   deploy code-only to the live host (excluding `fusion/` and live player exports), finish the one
   remaining missing-artist backfill, re-roll the Swing Republic × Alice Francis cover, and
@@ -115,6 +115,15 @@ Exposure/planning rules live in [AGENTS.md](AGENTS.md).
   deadlines, thread-spawn slot release, input validation 400s, non-loopback bind gate,
   `/api/jobs/cover` route-order fix, playback-memory harness tests + mute order fix,
   reorder refresh/toast, missing-job retry/filter, player-copy relative path, TODO scrub.
+  Live verification after PRs #19/#20 and code-only deploy: setup backfill finished the last
+  artist (256/256/256, card hidden); 32-track player shows zero clipped titles and the
+  influences dialog; PWA manifest installability has no errors and no service worker; queue
+  cards have no embedded audio and carry caption + re-roll controls; Macklemore job details
+  show canonical attribution; Secure cookie confirmed through the trusted proxy; API JSON
+  sends no-store. The Swing Republic × Alice Francis job (`20261229-212721-88c46c`) was
+  already gone from the live job store before the re-roll step (archive library retains its
+  wav/mp3/png/meta), so re-roll was verified via UI/API in the sandbox and the button is live
+  on all 62 finished cards.
 
 ## Housekeeping notes for daily agents
 
