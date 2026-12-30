@@ -569,6 +569,78 @@ JOBS = {}
 JOBS_FILE = os.path.join(DATA, 'jobs.json')
 MUSIC_Q, IMAGE_Q = [], []
 
+# ----------------------------------------------------------- add artist -----
+# POST /api/artists/add used to run the whole 10-45 s MusicBrainz + CAA +
+# iTunes + qwen4 caption chain inside the HTTP handler; an edge proxy 504'd
+# it. It is now a background job with a pollable progress status.
+
+ADD_LOCK = threading.Lock()
+ADD_STATE = {'latest': None, 'by_id': {}}  # keeps the last ~8 add ids
+
+ADD_STEPS = [
+    ('search', 'Look up artist on MusicBrainz'),
+    ('art', 'Fetch album artwork'),
+    ('tracks', 'Fetch reference tracks from iTunes'),
+    ('caption', 'Write style caption (qwen4)'),
+    ('catalog', 'Save catalog and pairings'),
+    ('links', 'Fetch links and about metadata'),
+]
+
+
+def _add_artist_thread(rec, name, hint):
+    global CATALOG
+
+    def cb(key, state, detail=''):
+        with ADD_LOCK:
+            for st in rec['steps']:
+                if st['key'] == key:
+                    st['state'] = state
+                    st['detail'] = detail
+                    break  # unknown keys ignored
+
+    def fail(err_text, detail):
+        with ADD_LOCK:
+            for st in reversed(rec['steps']):
+                if st['state'] == 'running':
+                    st['state'] = 'failed'
+                    st['detail'] = detail
+                    break
+            # leave 'pending' steps pending: the client shows them as not reached
+            rec['state'] = 'error'
+            rec['error'] = err_text
+            rec['finished'] = time.time()
+
+    try:
+        res = add_artist.add_artist(REPO, name, hint, LLM_API, LLM_MODEL,
+                                    log=lambda m: print(f'add-artist {name}: {m}', flush=True),
+                                    progress=cb)
+    except add_artist.AddError as e:
+        fail(str(e), str(e))
+        return
+    except Exception as e:
+        traceback.print_exc()
+        fail(f'{type(e).__name__}: {e}'[:300], f'{type(e).__name__}: {e}'[:200])
+        return
+    with ADD_LOCK:
+        for st in rec['steps']:
+            if st['state'] == 'pending':
+                st['state'] = 'skipped'
+        rec['state'] = 'done'
+        rec['finished'] = time.time()
+        a = res['artist']
+        rec['result'] = {
+            'ok': True,
+            'artist': {k: a.get(k) for k in ('artist', 'style', 'caption', 'entries', 'unique_titles')},
+            'art': f"/art/{slug(a['artist'])}.jpg" if a.get('art_source') else None,
+            'art_source': res.get('art_source'), 'mbid': res.get('mbid') or '',
+            'genres': res.get('genres', []), 'tracks': res.get('tracks', 0),
+            'pairings': res.get('pairings', []),
+        }
+    try:
+        CATALOG = load_catalog()
+    except Exception:
+        traceback.print_exc()
+
 
 def jobs_load():
     global JOBS
@@ -1746,6 +1818,22 @@ class Handler(BaseHTTPRequestHandler):
                             'duration_sec', 'cover_url', 'created')}
                           for j in done[:2000]]
             return self._json({'tracks': tracks})
+        if p == '/api/artists/add/status':
+            # poll an add-artist job: ?id=<id> for a specific run, else the latest
+            qs = urllib.parse.parse_qs(u.query)
+            aid = (qs.get('id', [''])[0] or '').strip()
+            with ADD_LOCK:
+                if aid:
+                    rec = ADD_STATE['by_id'].get(aid)
+                    if rec is None:
+                        return self._json({'error': 'unknown add id', 'code': 'not_found'}, 404)
+                else:
+                    rec = ADD_STATE['latest']
+                    if rec is None:
+                        return self._json({'error': 'no add status', 'code': 'not_found'}, 404)
+                snap = {k: rec.get(k) for k in ('id', 'name', 'state', 'error', 'started', 'finished', 'result')}
+                snap['steps'] = [dict(st) for st in rec['steps']]
+            return self._json(snap)
         if p == '/api/catalog':
             refresh_art()  # art lands on disk mid-provision: serve the live dir
             artists = [{k: a.get(k) for k in ('artist', 'slug', 'style', 'entries', 'unique_titles',
@@ -1973,30 +2061,47 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=mashup_cover_thread, args=(jid,), daemon=True).start()
             return self._json({'ok': True})
         if p == '/api/artists/add':
-            # add a new band to the catalog: MusicBrainz genres + album art + qwen4 caption + pairings
-            global CATALOG
+            # add a new band as a background job (MusicBrainz + art + caption
+            # + pairings take 10-45 s); poll /api/artists/add/status?id=<id>.
             name = (body.get('name') or '').strip()
             hint = (body.get('hint') or '').strip()
             if not name:
-                return self._json({'error': 'artist name required'}, 400)
-            try:
-                res = add_artist.add_artist(REPO, name, hint, LLM_API, LLM_MODEL,
-                                            log=lambda m: print(f'add-artist {name}: {m}', flush=True))
-            except add_artist.AddError as e:
-                return self._json({'error': str(e)}, 400)
-            except Exception as e:
-                traceback.print_exc()
-                return self._json({'error': f'{type(e).__name__}: {e}'[:300]}, 500)
-            CATALOG = load_catalog()
-            rec = res['artist']
-            return self._json({
-                'ok': True,
-                'artist': {k: rec.get(k) for k in ('artist', 'style', 'caption', 'entries', 'unique_titles')},
-                'art': f"/art/{slug(rec['artist'])}.jpg" if rec.get('art_source') else None,
-                'art_source': res.get('art_source'), 'mbid': res.get('mbid') or '',
-                'genres': res.get('genres', []), 'tracks': res.get('tracks', 0),
-                'pairings': res.get('pairings', []),
-            })
+                return self._json({'error': 'artist name required', 'code': 'invalid'}, 400)
+            if len(name) > 120:
+                return self._json({'error': 'artist name too long', 'code': 'invalid'}, 400)
+            # duplicate check, busy check and reservation share one critical
+            # section so two concurrent POSTs can't both reserve a slot.
+            with ADD_LOCK:
+                try:
+                    roster = add_artist.read_jsonl(os.path.join(REPO, 'fusion', 'artists.jsonl'))
+                except Exception:
+                    roster = []
+                for a in roster:
+                    canon = (a.get('artist') or '').strip()
+                    if canon.lower() == name.lower():
+                        return self._json({'error': f'{canon} is already in the roster',
+                                           'code': 'duplicate', 'artist': canon}, 400)
+                latest = ADD_STATE['latest']
+                if latest and latest.get('state') in ('queued', 'running'):
+                    busy_name = latest.get('name') or ''
+                    return self._json({'error': f'another add is already running ({busy_name})',
+                                       'code': 'busy',
+                                       'busy': {'id': latest.get('id'), 'name': busy_name}}, 409)
+                rec = {'id': secrets.token_hex(8), 'name': name, 'hint': hint,
+                       'state': 'running',
+                       'steps': [{'key': k, 'label': l, 'state': 'pending', 'detail': ''}
+                                 for k, l in ADD_STEPS],
+                       'error': None, 'result': None,
+                       'started': time.time(), 'finished': None}
+                ADD_STATE['latest'] = rec
+                ADD_STATE['by_id'][rec['id']] = rec
+                # keep the last ~8 ids
+                by_started = sorted(ADD_STATE['by_id'], key=lambda i: ADD_STATE['by_id'][i]['started'])
+                for old in by_started[:-8]:
+                    ADD_STATE['by_id'].pop(old, None)
+            # the thread runs outside the lock; it re-acquires ADD_LOCK per step
+            threading.Thread(target=_add_artist_thread, args=(rec, name, hint), daemon=True).start()
+            return self._json({'ok': True, 'id': rec['id'], 'name': name})
         if p == '/api/jobs/music':
             caption = (body.get('caption') or '').strip()
             if not caption:

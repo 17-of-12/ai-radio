@@ -522,10 +522,22 @@ def write_csv(path, rows):
 
 # --------------------------------------------------------------------- main
 
-def add_artist(catalog_dir, name, hint='', llm_api=None, llm_model=None, log=None):
+def add_artist(catalog_dir, name, hint='', llm_api=None, llm_model=None, log=None, progress=None):
     """Fetch metadata/art, write the caption, append the artist and rebuild pairings.
-    Returns a summary dict. Raises AddError for user-facing problems."""
+    Returns a summary dict. Raises AddError for user-facing problems.
+
+    progress(key, state, detail='') — optional callback for server-side callers
+    that want live step state; state is 'running'|'done'|'skipped'|'failed'.
+    Callback exceptions never affect the add."""
     log = log or (lambda *_: None)
+
+    def emit(key, state, detail=''):
+        if progress is None:
+            return
+        try:
+            progress(key, state, detail)
+        except Exception:
+            pass
     name = ' '.join((name or '').split())
     hint = ' '.join((hint or '').split())[:600]
     if not name:
@@ -546,6 +558,7 @@ def add_artist(catalog_dir, name, hint='', llm_api=None, llm_model=None, log=Non
         tracks_all = read_jsonl(os.path.join(fusion, 'tracks.jsonl'))
 
         # 1. MusicBrainz: mbid + genres/tags
+        emit('search', 'running', 'MusicBrainz')
         mbid, genres, tags = None, [], []
         try:
             log('musicbrainz: searching')
@@ -554,33 +567,51 @@ def add_artist(catalog_dir, name, hint='', llm_api=None, llm_model=None, log=Non
                 mbid = mb['id']
                 time.sleep(1.1)
                 genres, tags = mb_genres(mbid)
+                emit('search', 'done', f'MusicBrainz match {mbid} ({len(genres)} genres, {len(tags)} tags)')
+            else:
+                emit('search', 'skipped', 'not found on MusicBrainz')
         except Exception as e:
             log(f'musicbrainz failed: {e}')
+            emit('search', 'skipped', f'MusicBrainz failed: {e}')
 
         # 2. art + reference tracks
         dest = os.path.join(art_dir, slug(name) + '.jpg')
         art_source = None
         if os.path.isfile(dest) and os.path.getsize(dest) > 2000:
             art_source = 'existing'
-        if not art_source and mbid:
+            emit('art', 'skipped', 'existing artwork')
+        elif mbid:
+            emit('art', 'running', 'Cover Art Archive')
             log('art: musicbrainz cover art archive')
             if fetch_cover_mb(mbid, dest):
                 art_source = 'musicbrainz'
+                emit('art', 'done', 'Cover Art Archive')
         itracks = []
+        emit('tracks', 'running')
         try:
             log('tracks: itunes search')
             itracks = itunes_tracks(name)
-        except Exception:
-            pass
+            if itracks:
+                emit('tracks', 'done', f'{len(itracks)} reference tracks')
+            else:
+                emit('tracks', 'skipped', 'no iTunes tracks')
+        except Exception as e:
+            emit('tracks', 'skipped', f'iTunes failed: {e}')
         if not art_source:
+            emit('art', 'running', 'iTunes fallback')
             log('art: itunes fallback')
             if fetch_cover_itunes(name, [t['track'] for t in itracks], dest):
                 art_source = 'itunes'
+                emit('art', 'done', 'iTunes')
+            else:
+                emit('art', 'skipped', 'no artwork found')
 
         # 3. caption (description) + style/traits
+        emit('caption', 'running', 'qwen4')
         log('caption: qwen4')
         caption = caption_llm(name, genres, tags, hint, llm_api, llm_model)
         style = style_of(caption)
+        emit('caption', 'done', f'style: {style}')
         tr = caption_traits(caption)
 
         # 4. build records
@@ -625,6 +656,7 @@ def add_artist(catalog_dir, name, hint='', llm_api=None, llm_model=None, log=Non
         }
 
         # 5. write catalog atomically-ish: art already in place, then jsonl + pairings + csv
+        emit('catalog', 'running')
         artists.append(rec)
         tracks_all.extend(new_tracks)
         write_jsonl(os.path.join(fusion, 'artists.jsonl'), artists)
@@ -634,8 +666,10 @@ def add_artist(catalog_dir, name, hint='', llm_api=None, llm_model=None, log=Non
         write_csv(os.path.join(fusion, 'artists.csv'), artists)
         write_csv(os.path.join(fusion, 'tracks.csv'), tracks_all)
         write_csv(os.path.join(fusion, 'pairings.csv'), pairs)
+        emit('catalog', 'done', f'{len(pairs)} pairings')
 
         # 6. link sidecar (fusion/artist_meta.jsonl), same fetch as backfill
+        emit('links', 'running')
         try:
             log('links: musicbrainz url-rels + wikidata')
             meta_res = fetch_links(name, mbid)
@@ -675,8 +709,10 @@ def add_artist(catalog_dir, name, hint='', llm_api=None, llm_model=None, log=Non
                 write_meta(fusion, list(meta.values()))
                 log(f'links: {meta_res.get("mb_status")} '
                     f'({", ".join(k for k in sidecar["links"] if sidecar["links"][k]) or "no links"})')
+            emit('links', 'done', f'links: {meta_res.get("mb_status")}')
         except Exception as e:
             log(f'link fetch failed: {e}')
+            emit('links', 'skipped', f'link fetch failed: {e}')
 
     log('done')
     return {'artist': rec, 'art': f'/art/{slug_name}.jpg' if art_source else None,

@@ -393,6 +393,36 @@ class DeskTests(unittest.TestCase):
                          'scope_player_css.py --check failed: %s'
                          % proc.stdout.decode('utf-8', 'replace'))
 
+    def test_12_add_artist_job_contract(self):
+        # POST /api/artists/add is a background job with a pollable status;
+        # no test here triggers a real network add — only the contract edges.
+        st, _, body = request('GET', '/api/artists/add/status')
+        self.assertEqual(st, 401, 'add status must require auth')
+        st, _, body = request('GET', '/api/artists/add/status', cookie=COOKIE)
+        self.assertEqual(st, 404, 'a fresh server has no add status yet')
+        self.assertEqual(json.loads(body), {'error': 'no add status', 'code': 'not_found'})
+        st, _, body = request('GET', '/api/artists/add/status?id=nope', cookie=COOKIE)
+        self.assertEqual(st, 404)
+        parsed = json.loads(body)
+        self.assertEqual(parsed, {'error': 'unknown add id', 'code': 'not_found'})
+        st, _, body = request('POST', '/api/artists/add', {'name': '   '}, cookie=COOKIE)
+        self.assertEqual(st, 400)
+        parsed = json.loads(body)
+        self.assertEqual(parsed['code'], 'invalid')
+        self.assertEqual(parsed['error'], 'artist name required')
+        # duplicate of an existing roster artist: 400, and no job started
+        st, _, body = request('GET', '/api/catalog', cookie=COOKIE)
+        self.assertEqual(st, 200)
+        first = json.loads(body)['artists'][0]['artist']
+        st, _, body = request('POST', '/api/artists/add', {'name': first}, cookie=COOKIE)
+        self.assertEqual(st, 400)
+        parsed = json.loads(body)
+        self.assertIn('already in the roster', parsed['error'])
+        self.assertEqual(parsed['code'], 'duplicate')
+        self.assertEqual(parsed['artist'], first)
+        st, _, body = request('GET', '/api/artists/add/status', cookie=COOKIE)
+        self.assertEqual(st, 404, 'a rejected duplicate add must not start a job')
+
 
 if __name__ == '__main__':
     unittest.main()
