@@ -95,9 +95,32 @@ def slug(name):
     return re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-')[:80] or 'artist'
 
 
+# MusicBrainz/Wikimedia/Cover Art Archive/iTunes endpoints may redirect within
+# their own infrastructure; never let a third-party response bounce a fetch
+# to an arbitrary host or downgrade HTTPS.
+_REDIRECT_SUFFIXES = ('musicbrainz.org', 'coverartarchive.org', 'archive.org',
+                      'wikidata.org', 'wikipedia.org', 'apple.com', 'mzstatic.com')
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        pu = urllib.parse.urlparse(newurl)
+        host = (pu.hostname or '').lower()
+        if pu.scheme != 'https' or not any(host == d or host.endswith('.' + d)
+                                          for d in _REDIRECT_SUFFIXES):
+            raise urllib.error.URLError(f'redirect refused: {newurl[:120]}')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
+
+
 def _get(url, headers=None, timeout=25):
+    pu = urllib.parse.urlparse(url)
+    if pu.scheme not in ('http', 'https') or not pu.hostname:
+        raise ValueError(f'unsupported URL: {url[:80]}')
     req = urllib.request.Request(url, headers=headers or UA)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _OPENER.open(req, timeout=timeout) as r:
         data = r.read(10 * 1024 * 1024 + 1)
         if len(data) > 10 * 1024 * 1024:
             raise ValueError(f'response too large from {url[:80]}')
@@ -181,6 +204,36 @@ def mb_search_artist(name, fast=False):
     return cand
 
 
+_LINK_HOST_RULES = {
+    'wikidata': ('wikidata.org',),
+    'wikipedia': ('wikipedia.org',),
+    'bandcamp': ('bandcamp.com',),
+    'youtube': ('youtube.com', 'youtu.be'),
+    'soundcloud': ('soundcloud.com',),
+}
+
+
+def _clean_link(key, url):
+    """Keep only http(s) links and, for known services, only that service's
+    own domains — MusicBrainz url-rels are editable by the public."""
+    if not isinstance(url, str):
+        return ''
+    u = url.strip()
+    if not u:
+        return ''
+    try:
+        pu = urllib.parse.urlparse(u)
+        host = (pu.hostname or '').lower()
+    except ValueError:
+        return ''
+    if pu.scheme not in ('http', 'https') or not host:
+        return ''
+    rules = _LINK_HOST_RULES.get(key)
+    if rules and not any(host == d or host.endswith('.' + d) for d in rules):
+        return ''
+    return u
+
+
 def mb_url_rels(mbid, fast=False):
     """Map an artist's url-rels onto the link fields we keep.
     Returns {'homepage','wikidata','bandcamp','youtube','soundcloud'} ('' when
@@ -193,20 +246,23 @@ def mb_url_rels(mbid, fast=False):
         url = u.get('resource') if isinstance(u, dict) else (u or '')  # new/old ws2 shape
         if not url:
             continue
+        url = _clean_link('homepage', url)  # scheme/host check; per-key check below
         rtype = (rel.get('type') or '').lower()          # 'official homepage', 'wikidata', 'youtube', ...
         attrs = rel.get('attributes') or []
         if rtype == 'official homepage' or (rtype == 'website' and 'official' in attrs):
             if not out['homepage']:
                 out['homepage'] = url
         elif rtype == 'wikidata':
-            if not out['wikidata']:
-                out['wikidata'] = url
+            clean = _clean_link('wikidata', url)
+            if clean and not out['wikidata']:
+                out['wikidata'] = clean
         elif rtype in ('bandcamp', 'youtube', 'soundcloud') or \
                 (rtype in ('social network',) and any(s in attrs for s in ('bandcamp', 'youtube', 'soundcloud'))):
             key = rtype if rtype in ('bandcamp', 'youtube', 'soundcloud') else \
                 next(s for s in ('bandcamp', 'youtube', 'soundcloud') if s in attrs)
-            if not out[key]:
-                out[key] = url
+            clean = _clean_link(key, url)
+            if clean and not out[key]:
+                out[key] = clean
     return out
 
 
@@ -309,7 +365,7 @@ def fetch_links(name, mbid=None, allow_search=True, fast=False):
             links['wikipedia'] = wikipedia_search(name)
         time.sleep(0.3)
     res['mb_status'] = 'ok'
-    res['links'] = links
+    res['links'] = {k: _clean_link(k, v) for k, v in links.items()}
     return res
 
 

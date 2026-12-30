@@ -477,18 +477,28 @@ class DeskTests(unittest.TestCase):
 
 
     def test_13_security_headers_and_csp(self):
-        for path in ('/', '/radio/', '/api/me', '/robots.txt'):
+        for path in ('/', '/api/me', '/robots.txt'):
             st, hd, body = request('GET', path)
             self.assertEqual(st, 200, f'{path}: HTTP {st}')
             self.assertEqual(hd.get('X-Content-Type-Options'), 'nosniff', path)
             self.assertEqual(hd.get('X-Frame-Options'), 'SAMEORIGIN', path)
             self.assertEqual(hd.get('Referrer-Policy'), 'same-origin', path)
+            self.assertEqual(hd.get('X-Permitted-Cross-Domain-Policies'), 'none', path)
+            self.assertIn('camera=()', hd.get('Permissions-Policy', ''), path)
+            self.assertIn('max-age=', hd.get('Strict-Transport-Security', ''), path)
             csp = hd.get('Content-Security-Policy', '')
             self.assertIn("script-src 'self'", csp, path)
             self.assertIn("object-src 'none'", csp, path)
-            self.assertIn('frame-ancestors', csp, path)
+            self.assertIn("frame-ancestors 'self'", csp, path)
             srv = hd.get('Server', '')
             self.assertNotIn('Python', srv, f'Server header leaks Python: {srv!r}')
+        # the public player stays embeddable in cross-origin iframes; the desk
+        # itself remains same-origin-framed only
+        st, hd, body = request('GET', '/radio/')
+        self.assertEqual(st, 200)
+        self.assertNotIn('X-Frame-Options', hd)
+        self.assertIn('frame-ancestors *', hd.get('Content-Security-Policy', ''))
+        self.assertEqual(hd.get('X-Content-Type-Options'), 'nosniff')
         # the HTML has no inline script bodies or inline event handlers
         for rel in ('webapp/static/index.html', 'webapp/radio/index.html'):
             with open(os.path.join(REPO, rel), encoding='utf-8') as f:
@@ -634,6 +644,80 @@ class DeskTests(unittest.TestCase):
         st, _, body = request('POST', '/api/jobs/nope/cover', {}, cookie=COOKIE)
         self.assertEqual(st, 404)
 
+    def test_21_csrf_content_type_and_field_type_hardening(self):
+        origin = urllib.parse.urlsplit(BASE)
+        same = f'{origin.scheme}://{origin.netloc}'
+        # cross-origin / null / mismatched Referer POSTs are refused before auth
+        for hdr in ({'Origin': 'https://evil.example'},
+                    {'Origin': 'null'},
+                    {'Referer': 'https://evil.example/page'}):
+            st, _, body = request('POST', '/api/fusion/suggest',
+                                  {'a': 'x', 'b': 'y'}, cookie=COOKIE, headers=hdr)
+            self.assertEqual(st, 403, f'{hdr} -> HTTP {st} {body[:100]!r}')
+            self.assertIn('cross-origin', json.loads(body).get('error', ''))
+        # the matching Origin and matching Referer are both accepted
+        st, _, body = request('POST', '/api/fusion/suggest',
+                              {'a': 'x', 'b': 'y'}, cookie=COOKIE,
+                              headers={'Origin': same})
+        self.assertEqual(st, 200, body[:120])
+        st, _, body = request('POST', '/api/fusion/suggest',
+                              {'a': 'x', 'b': 'y'}, cookie=COOKIE,
+                              headers={'Referer': same + '/?tab=fusion'})
+        self.assertEqual(st, 200, body[:120])
+
+        def raw_post(path, data, headers, cookie=COOKIE):
+            req = urllib.request.Request(BASE + path, data=data, method='POST')
+            if cookie:
+                req.add_header('Cookie', cookie)
+            for k, v in headers.items():
+                req.add_header(k, v)
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    return r.status, r.read()
+            except urllib.error.HTTPError as e:
+                return e.code, e.read()
+
+        # non-JSON Content-Type is rejected (blocks no-cors text/plain CSRF)
+        st, body = raw_post('/api/fusion/suggest', b'{"a":"x","b":"y"}',
+                            {'Content-Type': 'text/plain'})
+        self.assertEqual(st, 415, body[:120])
+        # JSON must be an object
+        st, body = raw_post('/api/fusion/suggest', b'["a","b"]',
+                            {'Content-Type': 'application/json'})
+        self.assertEqual(st, 400)
+        self.assertIn('object', json.loads(body).get('error', ''))
+        # malformed field types return 400 JSON, never a dropped connection
+        bad = [
+            ('/api/radio/publish', {'id': 123}),
+            ('/api/radio/order', {'ids': 'not-a-list'}),
+            ('/api/radio/order', {'ids': [1, 2]}),
+            ('/api/fusion/suggest', {'a': 1, 'b': 'y'}),
+            ('/api/fusion/suggest', {'a': 'x', 'b': 'y', 'lead': 'c'}),
+            ('/api/fusion/lyrics', {'a': [], 'b': 'y'}),
+            ('/api/artists/add', {'name': ['Band']}),
+            ('/api/artists/add', {'name': 'x' * 121}),
+            ('/api/jobs/music', {'caption': 123}),
+            ('/api/jobs/music', {'caption': 'x', 'label': ['bad']}),
+            ('/api/jobs/music', {'caption': 'x', 'lyrics': {'a': 1}}),
+            ('/api/jobs/music', {'caption': 'x', 'lead': 'c'}),
+            ('/api/jobs/music', {'caption': 'x', 'duration_sec': 30, 'seed': -1}),
+            ('/api/jobs/cover', {'a_slug': '../x', 'b_slug': 'b'}),
+            ('/api/jobs/cover', {'a_slug': 'a', 'b_slug': 'b', 'prompt': {'x': 1}}),
+            ('/api/jobs/cover', {'a_slug': 'a', 'b_slug': 'b', 'seed': -1}),
+            ('/api/covers/delete', {'id': 5}),
+            ('/api/jobs/delete', {'id': ['x']}),
+        ]
+        for path, payload in bad:
+            st, _, body = request('POST', path, payload, cookie=COOKIE)
+            self.assertEqual(st, 400, f'{path} {payload!r} -> HTTP {st} {body[:100]!r}')
+            self.assertIsInstance(json.loads(body).get('error'), str)
+
+        # raw pre-auth login with text/plain is refused without consuming a guess
+        st, body = raw_post('/api/login', b'{"password":"x"}',
+                            {'Content-Type': 'text/plain',
+                             'X-Forwarded-For': '203.0.113.77'},
+                            cookie=None)
+        self.assertEqual(st, 415, body[:120])
 
 
 if __name__ == '__main__':
