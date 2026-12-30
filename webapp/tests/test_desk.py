@@ -633,14 +633,14 @@ class DeskTests(unittest.TestCase):
         st, _, body = request('GET', '/api/jobs?meta=1', cookie=COOKIE)
         self.assertEqual(json.loads(body)['total'], before, 'invalid requests must not create jobs')
 
-    def test_20_cover_reroll_gate_and_validation(self):
+    def test_20_cover_reroll_validation(self):
         self.assertIsNotNone(self.JID, 'test_04 did not render a job')
         st, _, body = request('POST', f'/api/jobs/{self.JID}/cover', {}, cookie=COOKIE)
         self.assertIn(st, (200, 409, 429), f'first re-roll HTTP {st} {body[:120]!r}')
-        if st == 200:
-            st2, _, body2 = request('POST', f'/api/jobs/{self.JID}/cover', {}, cookie=COOKIE)
-            self.assertIn(st2, (409, 429),
-                          f'second immediate re-roll must be gated, got HTTP {st2} {body2[:120]!r}')
+        # The concurrent gate (a second re-roll while one is queued/rendering
+        # returns 409) is pinned deterministically in test_units.py: the stub
+        # image backend can finish the first re-roll before this second HTTP
+        # round-trip, in which case another re-roll is legitimately allowed.
         st, _, body = request('POST', '/api/jobs/nope/cover', {}, cookie=COOKIE)
         self.assertEqual(st, 404)
 

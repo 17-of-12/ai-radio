@@ -120,6 +120,62 @@ class FetchHardeningTests(unittest.TestCase):
             srv.server_close()
 
 
+class CoverRerollGateTests(unittest.TestCase):
+    def test_cover_reroll_gate_blocks_second_request_while_queued(self):
+        import shutil
+        tmp = tempfile.mkdtemp(prefix='airadio-unit-')
+        env = dict(os.environ)
+        env.update({
+            'DATA_DIR': os.path.join(tmp, 'data'),
+            'RADIO_DIR': os.path.join(tmp, 'radio'),
+            'ARCHIVE_DIR': os.path.join(tmp, 'archive'),
+            'CATALOG_DIR': REPO,
+            'RADIO_PASSWORD': 'gate-password',
+        })
+        script = r'''
+import json, sys, threading, time, urllib.request, urllib.error
+sys.path.insert(0, 'webapp')
+import server
+# Keep the first re-roll's cover_status='queued' without starting real work.
+server.mashup_cover_thread = lambda jid: None
+jid = server.job_new('music', {'a': 'A', 'b': 'B', 'status': 'done',
+                               'cover_status': 'done', 'caption': 'x'})
+server.SESSIONS['gate-tok'] = time.time()
+srv = server.BoundedThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+th = threading.Thread(target=srv.serve_forever, daemon=True)
+th.start()
+base = f'http://127.0.0.1:{srv.server_address[1]}'
+def post():
+    req = urllib.request.Request(base + f'/api/jobs/{jid}/cover', data=b'{}',
+                                 method='POST',
+                                 headers={'Content-Type': 'application/json',
+                                          'Cookie': 'radio_session=gate-tok'})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+try:
+    st1, b1 = post()
+    st2, b2 = post()
+    print('first', st1, b1[:80], 'second', st2, b2[:80])
+    assert st1 == 200, (st1, b1)
+    assert st2 == 409, (st2, b2)
+    print('gate ok')
+finally:
+    srv.shutdown()
+    srv.server_close()
+'''
+        try:
+            p = subprocess.run([sys.executable, '-c', script], cwd=REPO, env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                               timeout=60)
+            self.assertEqual(p.returncode, 0, p.stdout)
+            self.assertIn('gate ok', p.stdout)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class PlayerCopyContractTests(unittest.TestCase):
     def test_recorded_player_copy_checksums_match(self):
         p = subprocess.run([sys.executable, os.path.join(WEBAPP, 'check_player_copies.py')],
