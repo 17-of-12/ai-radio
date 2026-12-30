@@ -66,10 +66,12 @@ Exposure/planning rules live in [AGENTS.md](AGENTS.md).
 Standing facts so nobody "fixes" them by mistake. Specialist work is done in this tree and
 ships through the release pipeline below; janitorial passes should keep these invariants.
 
-- **Host catalog vs release catalog.** The live host runs the full **251-artist** roster
-  (curated 243 + 8 imported web-added); `build_release.py` ships only the **22-artist**
-  steampunk/nerdcore/hip-hop family subset to GitHub. Both are correct — never sync one
-  over the other.
+- **Host catalog vs release catalog.** The live host runs the full roster (251 curated +
+  imported, plus live desk-added artists such as Ummet Ozcan — 252 as of 2026-12-30);
+  `build_release.py` ships only the **22-artist** steampunk/nerdcore/hip-hop family subset
+  to GitHub. Routine deploys ship code only — **never rsync dev `fusion/` over the host**
+  without merging host-added artists first (one deploy wiped a desk-added artist; see
+  DEPLOY.md). Both catalogs are correct — never sync one over the other.
 - **Dev git history vs GitHub `main`.** GitHub `main` is rebuilt from `release/ai-radio`
   snapshots: `python3 webapp/publish_repo.py --out release/ai-radio` → branch → PR →
   merge. Local dev-tree commits (e.g. the catalog import) are deliberately not on `main`;
