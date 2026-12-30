@@ -409,7 +409,7 @@ class DeskTests(unittest.TestCase):
         # behind it) reference must resolve unauthenticated
         assets = ['/style.css', '/app.js', '/bootstrap.js', '/radio-validate.js', '/radio-inline.css',
                   '/radio/playlist.js', '/radio/assets/radio.js',
-                  '/radio/player-info.js?v=11', '/radio/assets/style.css',
+                  '/radio/player-info.js?v=12', '/radio/assets/style.css',
                   '/radio/assets/geist.woff2', '/radio/assets/reactor.jpg',
                   '/radio/manifest.webmanifest',
                   '/radio/assets/icon-192.png', '/radio/assets/icon-512.png',

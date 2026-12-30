@@ -4,7 +4,7 @@ We asked a local music model to leave room between rap lines for a banjo and an 
 to answer. To hear how that went, play **I Am The Engine** (track 4) on
 [17 of 12 Radio](https://17of12.tech/radio/).
 
-**Release 0.1.0** is the first tagged public snapshot — see [CHANGELOG.md](CHANGELOG.md) and [SECURITY.md](SECURITY.md).
+**Release 0.1.1** is the current tagged public snapshot — see [CHANGELOG.md](CHANGELOG.md) and [SECURITY.md](SECURITY.md).
 
 **ai-radio** is the web app we built to make songs like that on our own hardware. Pick two artists
 and choose who leads. The app uses their catalog entries to draft a description of how they might
@@ -94,7 +94,10 @@ with ways to test without a GPU. If you're using a coding assistant, point it at
 
 In **Library**, click **add to player** on a finished track, then open **Radio**. Listeners can
 read the lyrics, follow links to the artists who inspired the track, and download the MP3 with
-its tags and any cover art.
+its tags and any cover art. Open a track's **info dialog** and click **Copy link** to share a
+direct link (built from the page's own origin/player path) that opens the radio and starts that
+track; if the browser blocks autoplay, the player selects the track and shows its visible
+"Press Play to enable audio" prompt (the Play control stays ready).
 
 To put the station on a website, copy the contents of [`webapp/radio/`](webapp/radio/) to
 your static host once the export finishes. That's the whole player, including the Three.js

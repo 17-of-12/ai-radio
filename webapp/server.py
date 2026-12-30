@@ -57,9 +57,9 @@ import provision
 HERE = os.path.dirname(os.path.abspath(__file__))
 try:
     with open(os.path.join(os.path.dirname(HERE), 'VERSION')) as _vf:
-        APP_VERSION = _vf.read().strip() or '0.1.0'
+        APP_VERSION = _vf.read().strip() or '0.1.1'
 except OSError:
-    APP_VERSION = '0.1.0'
+    APP_VERSION = '0.1.1'
 REPO = os.environ.get('CATALOG_DIR', os.path.dirname(HERE))
 DATA = os.environ.get('DATA_DIR', os.path.join(HERE, 'data'))
 RADIO_DIR = os.environ.get('RADIO_DIR', os.path.join(HERE, 'radio'))

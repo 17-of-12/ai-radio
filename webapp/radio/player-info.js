@@ -47,6 +47,10 @@
   var SVG_X =
     '<svg class="ti-ico" viewBox="0 0 24 24" aria-hidden="true">' +
     '<path d="M6 6l12 12M18 6 6 18"/></svg>';
+  var SVG_SHARE =
+    '<svg class="ti-ico" viewBox="0 0 24 24" aria-hidden="true">' +
+    '<path d="M10 13a5 5 0 0 0 7.07 0l2-2a5 5 0 0 0-7.07-7.07l-1.1 1.1"/>' +
+    '<path d="M14 11a5 5 0 0 0-7.07 0l-2 2a5 5 0 0 0 7.07 7.07l1.1-1.1"/></svg>';
   /* 2×3 dot grip, filled (player-info.css overrides .ti-ico's stroke defaults) */
   var SVG_GRIP =
     '<svg class="ti-ico ti-grip" viewBox="0 0 24 24" aria-hidden="true">' +
@@ -81,6 +85,14 @@
     try { return new URLSearchParams(location.search).has('local'); }
     catch (e) { return false; }
   }
+
+  var REQUESTED_TRACK_ID = '';
+  try {
+    if (!localMode()) {
+      var qTrack = new URLSearchParams(location.search).get('track');
+      if (qTrack != null) REQUESTED_TRACK_ID = String(qTrack).trim();
+    }
+  } catch (e) { REQUESTED_TRACK_ID = ''; }
 
   /* Fusion desk manage mode: the app copy running in the desk's Radio tab
      gets first-class add/remove affordances. Inline (window.RADIO_INLINE) it
@@ -155,6 +167,110 @@
     return s;
   }
 
+  /* Share links are built from the page's own origin/player path: a
+     standalone /radio/ page shares itself (preserving other query params),
+     while the desk's inline player uses RADIO_BASE (/radio/) on the current
+     origin so recipients land on the public player, not the login-protected
+     desk. Never embed a hostname. */
+  function shareBaseUrl() {
+    var href = '';
+    try { href = String(location.href || ''); } catch (e) { href = ''; }
+    if (window.RADIO_INLINE) {
+      var base = String(window.RADIO_BASE || '/radio/');
+      try {
+        if (typeof URL === 'function') {
+          var ref = href || ((String(location.origin || '')) + '/');
+          var iu = new URL(base, ref);
+          iu.search = '';
+          iu.hash = '';
+          return iu.href;
+        }
+      } catch (e) {}
+      var origin = '';
+      try { origin = String(location.origin || ''); } catch (e) {}
+      return (origin && origin !== 'null' ? origin : '') + base;
+    }
+    if (href) {
+      try {
+        if (typeof URL === 'function') {
+          var u = new URL(href);
+          u.hash = '';
+          return u.href;
+        }
+      } catch (e) {}
+      return href.split('#')[0];
+    }
+    var fallbackOrigin = '';
+    try { fallbackOrigin = String(location.origin || ''); } catch (e) {}
+    var path = '';
+    try { path = String(location.pathname || ''); } catch (e) {}
+    var search = '';
+    try { search = String(location.search || ''); } catch (e) {}
+    return (fallbackOrigin && fallbackOrigin !== 'null' ? fallbackOrigin : '') + path + search;
+  }
+
+  function shareUrlFor(jobId) {
+    var id = String(jobId == null ? '' : jobId).trim();
+    if (!id) return '';
+    var base = '';
+    try { base = shareBaseUrl(); } catch (e) { base = ''; }
+    if (!base) return '';
+    try {
+      if (typeof URL === 'function') {
+        var u = new URL(base);
+        u.searchParams.set('track', id);
+        u.hash = '';
+        return u.href;
+      }
+    } catch (e) {}
+    var clean = base.split('#')[0];
+    var q = clean.indexOf('?') >= 0 ? clean.slice(clean.indexOf('?') + 1) : '';
+    var parts = q ? q.split('&').filter(function (p) { return p && p.indexOf('track=') !== 0; }) : [];
+    parts.push('track=' + encodeURIComponent(id));
+    return clean.split('?')[0] + '?' + parts.join('&');
+  }
+
+  function legacyCopy(text) {
+    try {
+      if (!document || !document.createElement || !document.body) return false;
+      var ta = document.createElement('textarea');
+      ta.value = String(text);
+      ta.setAttribute('readonly', '');
+      try { ta.setAttribute('style', 'position:fixed;left:-9999px;top:0;opacity:0'); } catch (e) {}
+      document.body.appendChild(ta);
+      if (ta.select) { try { ta.select(); } catch (e) {} }
+      var ok = false;
+      try { ok = !!(document.execCommand && document.execCommand('copy')); } catch (e) { ok = false; }
+      if (ta.parentNode) {
+        if (ta.parentNode.removeChild) ta.parentNode.removeChild(ta);
+        else if (ta.parentNode._remove) ta.parentNode._remove(ta);
+      }
+      return ok;
+    } catch (e) { return false; }
+  }
+
+  function copyText(text) {
+    var nav = (typeof navigator !== 'undefined') ? navigator : null;
+    if (nav && nav.clipboard && typeof nav.clipboard.writeText === 'function') {
+      try {
+        var p = nav.clipboard.writeText(String(text));
+        if (p && typeof p.then === 'function') {
+          return p.then(function () { return true; }, function () { return legacyCopy(text); });
+        }
+        return Promise.resolve(legacyCopy(text));
+      } catch (e) { return Promise.resolve(legacyCopy(text)); }
+    }
+    return Promise.resolve(legacyCopy(text));
+  }
+
+  function showPlayerMessage(msg) {
+    var box = document.querySelector ? document.querySelector('#error') : null;
+    if (!box) return;
+    box.textContent = msg;
+    box.hidden = false;
+    if (box.removeAttribute) box.removeAttribute('hidden');
+  }
+
   function linksHtml(links) {
     if (!links || typeof links !== 'object') return '';
     var out = '';
@@ -218,11 +334,60 @@
     var dlHref = safeSrc(entry.src);
     if (dlHref) h += '<a class="ti-dl" href="' + esc(dlHref) + '" download="' + esc(dlName(entry)) + '">' +
       SVG_DL + '<span>Download MP3</span></a>';
-    if (info.job_id && (window.RADIO_INLINE || (window.RADIO_DESK && window.self !== window.top))) {
-      h += '<a class="ti-desk" href="/?job=' + encodeURIComponent(info.job_id) +
+    var jobId = info && info.job_id != null ? String(info.job_id).trim() : '';
+    var shareHref = jobId ? shareUrlFor(jobId) : '';
+    if (jobId) {
+      h += '<button class="ti-share" type="button" data-ti-share data-share-url="' + esc(shareHref) +
+        '" title="Copy a link that opens this track" aria-label="Copy a link to this track">' +
+        SVG_SHARE + '<span>Copy link</span></button>';
+    }
+    if (jobId && (window.RADIO_INLINE || (window.RADIO_DESK && window.self !== window.top))) {
+      h += '<a class="ti-desk" href="/?job=' + encodeURIComponent(jobId) +
         '">Open in fusion desk</a>';
     }
-    return h + '</div>';
+    h += '</div>';
+    if (jobId) {
+      h += '<div class="ti-share-out" hidden>' +
+        '<input type="text" class="ti-share-url" readonly aria-label="Track link" value="' +
+        esc(shareHref) + '" />' +
+        '<span class="ti-share-status" role="status" aria-live="polite"></span></div>';
+    }
+    return h;
+  }
+
+  function shareDialog(dialog, jobId, shareBtn) {
+    var id = String(jobId == null ? '' : jobId).trim();
+    var url = shareUrlFor(id);
+    var btn = shareBtn || (dialog && dialog.querySelector ? dialog.querySelector('.ti-share') : null);
+    var label = btn && btn.querySelector ? btn.querySelector('span') : null;
+    var out = dialog && dialog.querySelector ? dialog.querySelector('.ti-share-out') : null;
+    var input = dialog && dialog.querySelector ? dialog.querySelector('.ti-share-url') : null;
+    var status = dialog && dialog.querySelector ? dialog.querySelector('.ti-share-status') : null;
+    if (out) {
+      out.hidden = false;
+      if (out.removeAttribute) out.removeAttribute('hidden');
+      if (out.scrollIntoView) {
+        try { out.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (e) {}
+      }
+    }
+    if (!url) {
+      if (status) status.textContent = 'Could not build a link for this track.';
+      return;
+    }
+    if (input) {
+      input.value = url;
+      if (input.setAttribute) input.setAttribute('value', url);
+    }
+    if (status) status.textContent = 'Copying link…';
+    copyText(url).then(function (ok) {
+      if (label) label.textContent = ok ? 'Copied!' : 'Copy link';
+      if (btn && btn.setAttribute) btn.setAttribute('data-copied', ok ? '1' : '0');
+      if (status) status.textContent = ok ? 'Link copied' : 'Copy failed — select the link and copy it';
+      if (!ok && input) {
+        if (input.focus) { try { input.focus(); } catch (e) {} }
+        if (input.select) { try { input.select(); } catch (e) {} }
+      }
+    });
   }
 
   function openDialog(entry, info) {
@@ -239,6 +404,12 @@
             e.clientX < rect.left || e.clientX > rect.right ||
             e.clientY < rect.top || e.clientY > rect.bottom;
           if (outside) dlg.close();
+          return;
+        }
+        var share = e.target && e.target.closest ? e.target.closest('.ti-share') : null;
+        if (share) {
+          if (e.preventDefault) e.preventDefault();
+          shareDialog(dlg, dlg.dataset ? dlg.dataset.jobId : '', share);
           return;
         }
         /* "open in fusion desk": when the player runs inside the desk's Radio tab
@@ -735,7 +906,14 @@
   }
 
   function onMoveClick(e) {
-    var btn = e && e.target && e.target.closest ? e.target.closest('.move-btn') : null;
+    var tgt = e && e.target && e.target.closest ? e.target : null;
+    var btn = tgt ? tgt.closest('.move-btn') : null;
+    /* Move-only affordances (the up/down buttons and the drag grip): isolate
+       their clicks from any row-level activation, the same stopPropagation
+       discipline as the direct .info/.dl/.rm listeners — a move-only touch,
+       tap or keyboard activation must not also fire the row's default action. */
+    var grip = !btn && tgt ? tgt.closest('.drag-btn') : null;
+    if ((btn || grip) && e.stopPropagation) e.stopPropagation();
     if (!btn) return;
     var row = btn.closest ? btn.closest('.row') : null;
     var rowsEl = rowsHost();
@@ -956,6 +1134,7 @@
      Separate key from radio_playback (Fusion previews). Restored selection is
      paused — never autoplay — and positions resume when a track is selected. */
   var RADIO_STATE_KEY = 'radio_player_state';
+  var skipRestoreSrcKey = '';   /* ?track= links start at the beginning */
   var playMemWired = false;
   function readRadioState() {
     try {
@@ -1035,10 +1214,15 @@
         var src = srcKey(audioEl.getAttribute('src') || '');
         if (!src) return;
         lastSrc = src;
-        restorePos = (typeof positions[src] === 'number') ? positions[src] : null;
+        restorePos = (skipRestoreSrcKey && src === skipRestoreSrcKey)
+          ? null : ((typeof positions[src] === 'number') ? positions[src] : null);
         persist();
       });
       audioEl.addEventListener('loadedmetadata', function () {
+        if (skipRestoreSrcKey && srcKey(audioEl.getAttribute('src') || '') === skipRestoreSrcKey) {
+          restorePos = null;
+          skipRestoreSrcKey = '';
+        }
         if (restorePos == null || restorePos < 1) { restorePos = null; return; }
         try {
           if (isFinite(audioEl.duration) && audioEl.duration > 0 &&
@@ -1082,6 +1266,69 @@
 
   if (manageMode()) buildDeskManage();
 
+  function findTrackByJobId(jobId) {
+    var id = String(jobId == null ? '' : jobId).trim();
+    if (!id) return null;
+    var info = null;
+    bySrc.forEach(function (t) {
+      if (!info && t && String(t.job_id == null ? '' : t.job_id).trim() === id) info = t;
+    });
+    if (!info) return null;
+    var key = norm(info.src || '');
+    var list = window.FUSION_PLAYLIST || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && norm(list[i].src) === key) {
+        return { index: i, entry: list[i], info: info };
+      }
+    }
+    return null;
+  }
+
+  var trackRequestAttempted = false;
+  function applyRequestedTrack() {
+    if (trackRequestAttempted) return;
+    if (!REQUESTED_TRACK_ID || localMode()) return;
+    trackRequestAttempted = true;
+    var hit = findTrackByJobId(REQUESTED_TRACK_ID);
+    if (!hit) {
+      showPlayerMessage('That track link is no longer available.');
+      return;
+    }
+    var fp = window.FUSION_PLAYER;
+    if (!fp || typeof fp.select !== 'function') {
+      showPlayerMessage('Press Play to start this track.');
+      return;
+    }
+    try {
+      if (hit.entry && hit.entry.src) skipRestoreSrcKey = srcKey(hit.entry.src);
+      fp.select(hit.index);
+    } catch (e) {
+      showPlayerMessage('That track link could not be opened.');
+      return;
+    }
+    var playBtn = document.querySelector ? document.querySelector('.play') : null;
+    if (playBtn && typeof playBtn.click === 'function') {
+      try { playBtn.click(); return; } catch (e) {}
+    }
+    var audioEl = document.querySelector ? document.querySelector('#audio') : null;
+    if (audioEl && typeof audioEl.play === 'function') {
+      try {
+        var p = audioEl.play();
+        if (p && typeof p.catch === 'function') {
+          p.catch(function (err) {
+            if (err && err.name === 'NotAllowedError') showPlayerMessage('Press Play to enable audio.');
+            else showPlayerMessage('This track could not be played.');
+          });
+        }
+        return;
+      } catch (e) {
+        showPlayerMessage('Press Play to enable audio.');
+        return;
+      }
+    }
+    showPlayerMessage('Press Play to start this track.');
+  }
+
   var infoLoading = false, lastMissing = '';
 
   function loadInfo() {
@@ -1122,12 +1369,13 @@
   }
 
   loadInfo()
-    .then(function () { init(false); })
+    .then(function () { init(false); applyRequestedTrack(); })
     .catch(function () {
       /* radio-info.json missing/unreachable (fresh checkout before the first
          export): still wire the row observer and reorder hooks so the next
          playlist change can decorate and retry the fetch without a reload.
          The music keeps playing either way. */
       try { init(true); ensureQueueSummary(); } catch (e) { /* stay silent */ }
+      try { applyRequestedTrack(); } catch (e) { /* stay silent */ }
     });
 })();

@@ -383,6 +383,53 @@ html.desk-manage #add{display:none !important}
   color:var(--white,#f4f7fc);
   background-color:#6583dd1a;
 }
+.ti-share{
+  display:inline-flex;
+  align-items:center;
+  gap:.5rem;
+  padding:9px 14px;
+  border:1px solid #2d466e;
+  border-radius:10px;
+  background:#0c1a3166;
+  color:var(--white,#f4f7fc);
+  font:inherit;
+  font-size:.9rem;
+  font-weight:540;
+  cursor:pointer;
+}
+.ti-share:hover{
+  border-color:var(--cyan,#20d7e5);
+  background:#132846;
+}
+.ti-share:focus-visible{
+  outline:2px solid var(--cyan,#20d7e5);
+  outline-offset:2px;
+}
+.ti-share .ti-ico{width:17px;height:17px}
+.ti-share-out{
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:6px 10px;
+  margin-top:10px;
+}
+.ti-share-out[hidden]{display:none}
+.ti-share-url{
+  flex:1 1 220px;
+  min-width:0;
+  padding:7px 9px;
+  border:1px solid #2d466e;
+  border-radius:8px;
+  background:#081226;
+  color:#dfe7fb;
+  font:inherit;
+  font-size:.8rem;
+}
+.ti-share-url:focus{outline:2px solid var(--cyan,#20d7e5);outline-offset:1px}
+.ti-share-status{
+  color:var(--muted,#b6c3de);
+  font-size:.8rem;
+}
 
 /* ---- playlist summary: track count + total runtime in .queue-head ---- */
 .queue-summary{color:var(--muted,#b6c3de);font-size:clamp(.8rem,.92vw,.98rem);font-variant-numeric:tabular-nums;white-space:nowrap;margin-left:auto;margin-right:8px}

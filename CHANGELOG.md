@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.1 — 2026-12-30
+
+### Added
+
+- **Shareable track links**: the track info dialog (desk inline player and public `/radio/`
+  copy) now has a **Copy link** action. The URL is built from the current page origin and
+  player path (desk inline uses its public `/radio/` base), carries the stable `job_id` as
+  `?track=<job_id>`, and copies to the clipboard with a visible selectable-URL fallback.
+  Opening a `?track=` link selects the matching playlist entry and attempts playback;
+  if browser autoplay policy blocks audio, the selected track stays ready and the player
+  shows its visible "Press Play to enable audio" prompt. Unknown/deleted ids show an
+  unavailable message; `?local`, embedded iframe and desk-inline modes are preserved.
+
+### Fixed
+
+- Move up/down and drag-grip clicks are explicitly isolated from row activation handling
+  (`stopPropagation` hardening).
+
 ## 0.1.0 — 2026-12-30
 
 First tagged public snapshot.

@@ -733,7 +733,8 @@ function freshEnv({ search = '', playlist, jsonInfo, failFetch = false, radioDes
     window.RADIO_INLINE = true;
     window.AIRadio = { msgs: [], handle(m) { this.msgs.push(m); } };
   }
-  const location = { search };
+  const location = { search, href: 'https://radio.example/radio/' + search,
+    origin: 'https://radio.example', pathname: '/radio/', protocol: 'https:' };
   let obs = null;
   class MutationObserver {
     constructor(cb) { this.cb = cb; obs = this; }
@@ -1476,6 +1477,34 @@ function decoratedRows(rowsEl) {
     check('move-up on the first row is a no-op (no extra message)',
       reorders(t.posted).length === 1);
 
+    /* -- click isolation: move-only affordances must not bubble to a
+          row-level activation (code-audit logic_bug) — same stopPropagation
+          discipline as the direct .info/.dl/.rm listeners -- */
+    const stopMove = { n: 0 };
+    t.env.rowsEl.dispatch('click', {
+      target: t.env.rowsEl.querySelectorAll('.row')[1].querySelector('.move-down'),
+      preventDefault() {},
+      stopPropagation() { stopMove.n++; },
+    });
+    check('move-btn click is isolated from row activation (stopPropagation called)',
+      stopMove.n === 1, JSON.stringify(stopMove));
+    const stopGrip = { n: 0 };
+    t.env.rowsEl.dispatch('click', {
+      target: t.env.rowsEl.querySelectorAll('.row')[2].querySelector('.drag-btn'),
+      preventDefault() {},
+      stopPropagation() { stopGrip.n++; },
+    });
+    check('grip click is isolated from row activation (stopPropagation called)',
+      stopGrip.n === 1, JSON.stringify(stopGrip));
+    const stopPass = { n: 0 };
+    t.env.rowsEl.dispatch('click', {
+      target: t.env.rowsEl.querySelectorAll('.row')[3].querySelector('.track'),
+      preventDefault() {},
+      stopPropagation() { stopPass.n++; },
+    });
+    check('ordinary row clicks are left untouched (no stopPropagation)',
+      stopPass.n === 0, JSON.stringify(stopPass));
+
     /* -- no handles outside manage mode -- */
     const plain = freshEnv({ playlist, jsonInfo: infoDoc });  // top-level, no RADIO_DESK
     await sleep(30);
@@ -1975,6 +2004,287 @@ function decoratedRows(rowsEl) {
     await sleep(30);
     check('no localStorage: player memory does not throw', g.vol.value === '0.75');
     delete global.localStorage;
+  }
+
+  /* ---- R. shareable track links (?track=<job_id> and dialog share) ---- */
+  console.log('\nR. shareable track links');
+  {
+    const firstId = infoDoc.tracks[0].job_id;
+    const secondId = infoDoc.tracks[1].job_id;
+    const addError = (env) => {
+      const e = el('div'); e.setAttribute('id', 'error'); e.hidden = true;
+      env.doc.body.appendChild(e);
+      return e;
+    };
+    /* 1. standalone dialog renders the share action + URL from page origin/path */
+    {
+      const env = freshEnv({ playlist, jsonInfo: infoDoc });
+      await sleep(30);
+      env.rowsEl.querySelectorAll('.row')[0].querySelector('.info-btn').dispatch('click', {});
+      const dlg = env.doc.body.querySelector('#track-info');
+      const html = dlg ? dlg.innerHTML : '';
+      const m = /data-share-url="([^"]*)"/.exec(html);
+      const shareUrl = m ? m[1].replace(/&amp;/g, '&') : '';
+      check('dialog renders a .ti-share button with Copy link label',
+        html.includes('class="ti-share"') && html.includes('data-ti-share')
+        && html.includes('<span>Copy link</span>'));
+      check('standalone share URL uses the page origin + player path',
+        shareUrl === 'https://radio.example/radio/?track=' + encodeURIComponent(firstId),
+        shareUrl);
+      check('dialog includes the hidden share-link output field',
+        html.includes('class="ti-share-out"') && html.includes('aria-label="Track link"')
+        && html.includes('class="ti-share-status"'));
+    }
+    /* 2. standalone URL follows whatever origin/path the page is accessed at */
+    {
+      const env = freshEnv({ search: '?foo=1', playlist, jsonInfo: infoDoc });
+      await sleep(20);
+      global.location.href = 'https://other.example/x/radio/index.html?foo=1&track=oldid';
+      global.location.origin = 'https://other.example';
+      global.location.pathname = '/x/radio/index.html';
+      global.location.search = '?foo=1&track=oldid';
+      env.rowsEl.querySelectorAll('.row')[0].querySelector('.info-btn').dispatch('click', {});
+      const html = env.doc.body.querySelector('#track-info').innerHTML;
+      const m = /data-share-url="([^"]*)"/.exec(html);
+      const shareUrl = m ? m[1].replace(/&amp;/g, '&') : '';
+      check('share URL is built from the actual page origin/path (never a hardcoded host)',
+        shareUrl === 'https://other.example/x/radio/index.html?foo=1&track=' + encodeURIComponent(firstId),
+        shareUrl);
+      check('existing query params are preserved and ?track replaces the old track',
+        shareUrl.includes('foo=1') && !shareUrl.includes('oldid'), shareUrl);
+    }
+    /* 3. desk-inline uses RADIO_BASE on the current origin (public /radio/) */
+    {
+      const env = freshEnv({ playlist, jsonInfo: infoDoc, inline: true, radioDesk: true });
+      env.window.RADIO_BASE = '/radio/';
+      await sleep(20);
+      global.location.href = 'https://desk.example/';
+      global.location.origin = 'https://desk.example';
+      global.location.pathname = '/';
+      global.location.search = '';
+      env.rowsEl.querySelectorAll('.row')[0].querySelector('.info-btn').dispatch('click', {});
+      const html = env.doc.body.querySelector('#track-info').innerHTML;
+      const m = /data-share-url="([^"]*)"/.exec(html);
+      const shareUrl = m ? m[1].replace(/&amp;/g, '&') : '';
+      check('inline desk share URL targets /radio/ on the current origin (not the desk root)',
+        shareUrl === 'https://desk.example/radio/?track=' + encodeURIComponent(firstId),
+        shareUrl);
+    }
+    /* 4. no job_id -> no share affordance */
+    {
+      const noJob = JSON.parse(JSON.stringify(infoDoc));
+      delete noJob.tracks[0].job_id;
+      const env = freshEnv({ playlist, jsonInfo: noJob });
+      await sleep(30);
+      env.rowsEl.querySelectorAll('.row')[0].querySelector('.info-btn').dispatch('click', {});
+      const html = env.doc.body.querySelector('#track-info').innerHTML;
+      check('track without job_id has no share button or output field',
+        !html.includes('ti-share') && !html.includes('data-ti-share'));
+    }
+    /* 5. click copies the URL and updates button/status/input */
+    {
+      const env = freshEnv({ playlist, jsonInfo: infoDoc });
+      await sleep(20);
+      env.rowsEl.querySelectorAll('.row')[1].querySelector('.info-btn').dispatch('click', {});
+      const dlg = env.doc.body.querySelector('#track-info');
+      const shareBtn = el('button'); shareBtn.className = 'ti-share';
+      const label = el('span'); label.textContent = 'Copy link'; shareBtn.appendChild(label);
+      const out = el('div'); out.className = 'ti-share-out'; out.hidden = true;
+      out.scrollIntoView = () => { out.scrolled = true; };
+      const input = el('input'); input.className = 'ti-share-url'; input.value = '';
+      input.select = () => { input.selected = true; };
+      input.focus = () => { input.focused = true; };
+      const status = el('span'); status.className = 'ti-share-status';
+      dlg.querySelector = (sel) => ({
+        '.ti-share': shareBtn, '.ti-share-out': out, '.ti-share-url': input,
+        '.ti-share-status': status,
+      }[sel] || null);
+      const savedNav = global.navigator;
+      let copied = null;
+      Object.defineProperty(global, 'navigator', { configurable: true, writable: true,
+        value: { clipboard: { writeText: (t) => { copied = String(t); return Promise.resolve(); } } } });
+      try {
+        dlg.dispatch('click', {
+          target: { closest: (sel) => (sel === '.ti-share' ? shareBtn : null) },
+          preventDefault() {},
+        });
+        await sleep(20);
+        const want = 'https://radio.example/radio/?track=' + encodeURIComponent(secondId);
+        check('share click copies the generated track URL', copied === want, String(copied));
+        check('share click reveals the URL input and sets Copied!/status',
+          out.hidden === false && input.value === want && label.textContent === 'Copied!'
+          && status.textContent === 'Link copied' && shareBtn.getAttribute('data-copied') === '1'
+          && out.scrolled === true,
+          JSON.stringify({ hidden: out.hidden, v: input.value, label: label.textContent, st: status.textContent }));
+      } finally {
+        Object.defineProperty(global, 'navigator', { configurable: true, writable: true, value: savedNav });
+      }
+    }
+    /* 6. clipboard failure falls back to visible selectable URL (no clipboard API) */
+    {
+      const env = freshEnv({ playlist, jsonInfo: infoDoc });
+      await sleep(20);
+      env.rowsEl.querySelectorAll('.row')[0].querySelector('.info-btn').dispatch('click', {});
+      const dlg = env.doc.body.querySelector('#track-info');
+      const shareBtn = el('button'); shareBtn.className = 'ti-share';
+      const label = el('span'); label.textContent = 'Copy link'; shareBtn.appendChild(label);
+      const out = el('div'); out.className = 'ti-share-out'; out.hidden = true;
+      const input = el('input'); input.className = 'ti-share-url'; input.value = '';
+      input.select = () => { input.selected = true; };
+      input.focus = () => { input.focused = true; };
+      const status = el('span'); status.className = 'ti-share-status';
+      dlg.querySelector = (sel) => ({
+        '.ti-share': shareBtn, '.ti-share-out': out, '.ti-share-url': input,
+        '.ti-share-status': status,
+      }[sel] || null);
+      const savedNav = global.navigator;
+      Object.defineProperty(global, 'navigator', { configurable: true, writable: true, value: {} });
+      try {
+        dlg.dispatch('click', {
+          target: { closest: (sel) => (sel === '.ti-share' ? shareBtn : null) },
+          preventDefault() {},
+        });
+        await sleep(20);
+        const want = 'https://radio.example/radio/?track=' + encodeURIComponent(firstId);
+        check('no clipboard API -> fallback failure is handled without throwing',
+          input.value === want && label.textContent === 'Copy link'
+          && status.textContent.includes('Copy failed') && input.focused === true
+          && input.selected === true && shareBtn.getAttribute('data-copied') === '0',
+          JSON.stringify({ v: input.value, l: label.textContent, s: status.textContent }));
+        check('failure still shows the selectable share URL field', out.hidden === false);
+      } finally {
+        Object.defineProperty(global, 'navigator', { configurable: true, writable: true, value: savedNav });
+      }
+    }
+    /* 7. legacy execCommand fallback succeeds when clipboard API is unavailable */
+    {
+      const env = freshEnv({ playlist, jsonInfo: infoDoc });
+      await sleep(20);
+      env.rowsEl.querySelectorAll('.row')[0].querySelector('.info-btn').dispatch('click', {});
+      const dlg = env.doc.body.querySelector('#track-info');
+      const shareBtn = el('button'); shareBtn.className = 'ti-share';
+      const label = el('span'); label.textContent = 'Copy link'; shareBtn.appendChild(label);
+      const out = el('div'); out.className = 'ti-share-out'; out.hidden = true;
+      const input = el('input'); input.className = 'ti-share-url'; input.value = '';
+      input.select = () => { input.selected = true; };
+      input.focus = () => {};
+      const status = el('span'); status.className = 'ti-share-status';
+      dlg.querySelector = (sel) => ({
+        '.ti-share': shareBtn, '.ti-share-out': out, '.ti-share-url': input,
+        '.ti-share-status': status,
+      }[sel] || null);
+      const savedNav = global.navigator;
+      Object.defineProperty(global, 'navigator', { configurable: true, writable: true, value: {} });
+      let copiedText = null, execCalls = 0;
+      env.doc.execCommand = (cmd) => { execCalls++; return cmd === 'copy'; };
+      const origCreate = env.doc.createElement;
+      env.doc.createElement = (tag) => {
+        const n = origCreate(tag);
+        if (String(tag).toLowerCase() === 'textarea') n.select = () => { copiedText = n.value; };
+        return n;
+      };
+      try {
+        dlg.dispatch('click', {
+          target: { closest: (sel) => (sel === '.ti-share' ? shareBtn : null) },
+          preventDefault() {},
+        });
+        await sleep(20);
+        check('clipboard API unavailable -> execCommand fallback copies the URL',
+          execCalls === 1 && copiedText === 'https://radio.example/radio/?track=' + encodeURIComponent(firstId)
+          && label.textContent === 'Copied!');
+      } finally {
+        Object.defineProperty(global, 'navigator', { configurable: true, writable: true, value: savedNav });
+      }
+    }
+    /* 8. special job ids are URL-encoded and still resolve via ?track= */
+    {
+      const specialId = 'job/with?chars&x=1';
+      const special = JSON.parse(JSON.stringify(infoDoc));
+      special.tracks[0].job_id = specialId;
+      const env = freshEnv({ playlist, jsonInfo: special });
+      await sleep(20);
+      env.rowsEl.querySelectorAll('.row')[0].querySelector('.info-btn').dispatch('click', {});
+      const html = env.doc.body.querySelector('#track-info').innerHTML;
+      const m = /data-share-url="([^"]*)"/.exec(html);
+      const href = m ? m[1].replace(/&amp;/g, '&') : '';
+      check('job ids with URL-significant chars are percent-encoded in share links',
+        href === 'https://radio.example/radio/?track=' + encodeURIComponent(specialId), href);
+    }
+    /* 9. ?track=<job_id> selects by stable job_id and attempts play */
+    {
+      const env = freshEnv({ search: '?track=' + encodeURIComponent(secondId),
+        playlist, jsonInfo: infoDoc, audio: true });
+      const err = addError(env);
+      let selected = -1, playClicks = 0;
+      env.window.FUSION_PLAYER = { select(i) { selected = i; }, current() { return null; } };
+      const pb = el('button'); pb.className = 'play'; pb.click = () => { playClicks++; };
+      env.doc.body.appendChild(pb);
+      await sleep(30);
+      check('?track selects the playlist entry whose radio-info job_id matches',
+        selected === 1, String(selected));
+      check('?track attempts play through the player .play control',
+        playClicks === 1, String(playClicks));
+      check('?track with a valid id shows no error prompt', err.hidden === true);
+    }
+    /* 10. blocked autoplay falls back to a visible Press Play prompt */
+    {
+      const env = freshEnv({ search: '?track=' + encodeURIComponent(firstId),
+        playlist, jsonInfo: infoDoc, audio: true });
+      const err = addError(env);
+      let selected = -1;
+      env.window.FUSION_PLAYER = { select(i) { selected = i; }, current() { return null; } };
+      env.audio.play = () => Promise.reject(Object.assign(new Error('blocked'), { name: 'NotAllowedError' }));
+      await sleep(30);
+      check('blocked autoplay still selects the requested track', selected === 0, String(selected));
+      check('blocked autoplay shows a visible Press Play prompt',
+        err.hidden === false && /Press Play/.test(err.textContent), JSON.stringify(err.textContent));
+    }
+    /* 11. unknown/deleted job id is handled with a visible message, no throw */
+    {
+      const env = freshEnv({ search: '?track=deleted-job-id',
+        playlist, jsonInfo: infoDoc, audio: true });
+      const err = addError(env);
+      let selected = -1;
+      env.window.FUSION_PLAYER = { select(i) { selected = i; }, current() { return null; } };
+      await sleep(30);
+      check('unknown ?track does not select a track', selected === -1, String(selected));
+      check('unknown ?track shows a visible unavailable message',
+        err.hidden === false && /no longer available/.test(err.textContent), JSON.stringify(err.textContent));
+    }
+    /* 12. missing radio-info with ?track is handled, not a crash */
+    {
+      const env = freshEnv({ search: '?track=' + encodeURIComponent(firstId),
+        playlist, jsonInfo: null, failFetch: true });
+      const err = addError(env);
+      await sleep(30);
+      check('?track with missing radio-info shows unavailable instead of throwing',
+        err.hidden === false && /no longer available/.test(err.textContent), JSON.stringify(err.textContent));
+    }
+    /* 13. ?local mode ignores ?track and keeps local player behavior */
+    {
+      const env = freshEnv({ search: '?local&track=' + encodeURIComponent(firstId),
+        playlist, jsonInfo: infoDoc, audio: true });
+      const err = addError(env);
+      let selected = -1;
+      env.window.FUSION_PLAYER = { select(i) { selected = i; }, current() { return null; } };
+      await sleep(30);
+      check('?local ignores ?track (no selection, no error, no decoration)',
+        selected === -1 && err.hidden === true
+        && env.rowsEl.querySelectorAll('.info-btn').length === 0
+        && env.rowsEl.querySelectorAll('.dl-btn').length === 0);
+    }
+    /* 14. framed embed keeps share link support (listen-only) */
+    {
+      const env = freshEnv({ embedded: true, playlist, jsonInfo: infoDoc });
+      await sleep(30);
+      env.rowsEl.querySelectorAll('.row')[0].querySelector('.info-btn').dispatch('click', {});
+      const html = env.doc.body.querySelector('#track-info').innerHTML;
+      check('framed embed dialog still exposes the share link action',
+        html.includes('data-ti-share') && html.includes('?track=' + encodeURIComponent(firstId)));
+      check('framed embed remains listen-only (no desk-add/rm chrome)',
+        !env.doc.body.querySelector('#desk-add')
+        && env.rowsEl.querySelectorAll('.rm-btn').length === 0);
+    }
   }
 
   /* ---- O. span guard: freshEnv + its extracted helper stay <= 80 lines
