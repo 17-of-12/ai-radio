@@ -130,7 +130,7 @@ default to empty. The default `LLM_MODEL` is `qwen4-35b-a3b`.
 | `RADIO_PASSWORD_FILE` | Unset | Read the app password from a file. |
 | `RADIO_PASSWORD` | Unset | Set the password directly. Takes precedence over the file. |
 | `RADIO_PUBLIC` | `1` | Serve `/radio/` without a login, even when the app has a password. Set to `0` to apply the same login to the player. |
-| `RADIO_TRUSTED_PROXIES` | `127.0.0.1,::1` | Comma-separated proxy IPs/CIDRs whose `X-Forwarded-For` is trusted for the login throttle and `Secure` cookie flag. Set this to your reverse proxy's address when it is on another host (e.g. `192.168.4.10`); the client is taken as the rightmost untrusted hop. |
+| `RADIO_TRUSTED_PROXIES` | `127.0.0.1,::1` | Comma-separated proxy IPs/CIDRs whose `X-Forwarded-For` is trusted for the login throttle and `Secure` cookie flag. Set this to your reverse proxy's address when it is on another host (e.g. its LAN address); the client is taken as the rightmost untrusted hop. |
 | `RADIO_ALLOW_OPEN` | Unset | Refuses to bind a non-loopback address with no password unless this is set to `1`. |
 | `MAX_MUSIC_QUEUE` / `MAX_IMAGE_QUEUE` | `25` / `100` | Maximum active (queued + rendering) jobs per backend; extra submissions get HTTP 429. |
 | `MAX_CONCURRENT_REQUESTS` | `64` | Concurrent request handler cap (503 when saturated); request headers/body reads have 15 s deadlines. |

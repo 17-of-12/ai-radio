@@ -1907,7 +1907,9 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _json(self, obj, code=200):
-        self._send(code, json.dumps(obj))
+        # authenticated API payloads can include private prompts/lyrics/labels;
+        # never let browsers or intermediaries store them
+        self._send(code, json.dumps(obj), extra={'Cache-Control': 'no-store'})
 
     def _cookie_value(self):
         cookie = self.headers.get('Cookie', '')

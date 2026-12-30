@@ -63,7 +63,7 @@ h2{font-size:clamp(1.55rem,1.92vw,2rem);line-height:1.15;letter-spacing:-.036em;
 .copy>*{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .copy strong{letter-spacing:-.017em;font-size:clamp(1rem,1.29vw,1.4rem);font-weight:650}
 /* titles wrap to two lines instead of clipping to a few characters next to the row actions */
-.copy strong{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;white-space:normal;overflow-wrap:anywhere;line-height:1.16}
+.copy strong{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;white-space:normal;overflow-wrap:anywhere;line-height:1.16}
 .current .copy strong{-webkit-line-clamp:2}
 .copy span,.length,time{color:var(--muted);font-size:clamp(.86rem,1.03vw,1.09rem);font-weight:430}
 .length,time{font-variant-numeric:tabular-nums}
