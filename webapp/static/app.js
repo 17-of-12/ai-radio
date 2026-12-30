@@ -9,6 +9,8 @@ const state = {
   artists: [], byName: {}, starters: [],
   lead: 'a', curA: null, curB: null, src: 'starters', focus: null,
   jobs: [], pollTimer: null,
+  // add-band wizard: the job survives modal close (header chip + background poll)
+  addJob: null, addTimer: null,
   radio: { ids: [], missing: [], exporting: false },
   activeTab: 'roster', pendingJob: null, coverFilter: 'all',
   radioDirty: false,
@@ -33,7 +35,13 @@ async function api(path, opts = {}) {
   const r = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts });
   if (r.status === 401) { showLogin(); throw new Error('auth'); }
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+  if (!r.ok) {
+    const err = new Error(j.error || `HTTP ${r.status}`);
+    err.status = r.status;
+    err.code = j.code;
+    err.body = j;
+    throw err;
+  }
   return j;
 }
 
@@ -68,6 +76,7 @@ async function boot() {
   bindUI();
   startPolling();
   await loadSetup();
+  resumeAddOnBoot(); // re-attach to an add-band job the server still has running
   // ?job=<id> — the player's "open in fusion desk" link: open that job's modal
   const qJob = new URLSearchParams(location.search).get('job');
   if (qJob) state.pendingJob = qJob;
@@ -281,51 +290,561 @@ function renderSetup() {
 
 /* ---------------------------------------------------- add band modal */
 
+/* Phase-based wizard: 'form' → 'running' → 'done' | 'error'. state.addJob
+   survives modal close/reopen: closing detaches the UI (the header chip
+   takes over) but the background poll keeps running until the job ends. */
+
+let addWatchGen = 0; // invalidates in-flight progress polls when a new watch starts
+
+/* Strip JS exception class prefixes from server errors for display. */
+function shortAddError(msg) {
+  return String(msg || 'add failed').replace(/^[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception):\s*/, '');
+}
+let addUiGen = 0;    // bumps when the modal closes or its content is replaced, so a
+                     // detached poll never paints into the wrong view
+
+const ADD_STEP_MARK = { done: '✓', skipped: '–', failed: '✕' };
+
+function addModalOpen() {
+  const m = $('#modal');
+  return !!m && !m.classList.contains('hidden');
+}
+
+function addStartedMs(started) {
+  if (started == null) return null;
+  let ms;
+  if (typeof started === 'number') ms = started > 1e12 ? started : started * 1000;
+  else ms = Date.parse(started);
+  return isNaN(ms) ? null : ms;
+}
+
+/* ms elapsed for a status snapshot (frozen at `finished` once terminal) */
+function addElapsedMs(d) {
+  const start = addStartedMs(d && d.started);
+  if (start == null) return null;
+  const end = (d.state === 'done' || d.state === 'error') ? addStartedMs(d.finished) : null;
+  return Math.max(0, (end != null ? end : Date.now()) - start);
+}
+
+function addProgSetFill(pct) {
+  const fill = $('#add-prog-fill');
+  if (fill) fill.style.width = Math.max(0, Math.min(100, pct)) + '%';
+}
+
+/* Central close: hides the wizard, detaches the UI (UI-attach token bump)
+   and keeps a running job alive in the background — the header chip shows. */
+function closeModal() {
+  const modal = $('#modal');
+  const wasOpen = !!modal && !modal.classList.contains('hidden');
+  if (modal) modal.classList.add('hidden');
+  $('#modal-box').classList.remove('add-box');
+  addUiGen++;
+  if (state.addTimer) { clearInterval(state.addTimer); state.addTimer = null; }
+  if (state.addJob && state.addJob.phase === 'done') state.addJob = null;
+  if (wasOpen) {
+    const back = $('#add-artist-btn');
+    if (back) back.focus();
+  }
+  syncAddChip();
+}
+
+/* Header chip: visible only while an add job is live and the wizard is not. */
+function syncAddChip() {
+  const chip = $('#add-chip');
+  if (!chip) return;
+  const job = state.addJob;
+  chip.textContent = '';
+  chip.classList.remove('failed');
+  if (!job || addModalOpen() || (job.phase !== 'running' && job.phase !== 'error')) {
+    chip.classList.add('hidden');
+    return;
+  }
+  chip.classList.remove('hidden');
+  if (job.phase === 'error') {
+    chip.textContent = 'add failed — retry';
+    chip.classList.add('failed');
+    return;
+  }
+  const spin = document.createElement('span');
+  spin.className = 'add-spin';
+  chip.append(spin, document.createTextNode(`Adding ${job.name}…`));
+}
+
+/* After a page load, re-attach to an add job the server still has running. */
+async function resumeAddOnBoot() {
+  try {
+    const d = await api('/api/artists/add/status');
+    if (!d || d.state !== 'running') return;
+    state.addJob = {
+      id: d.id, name: d.name || '', hint: d.hint || '',
+      payload: { name: d.name || '', hint: d.hint || '' },
+      phase: 'running', lastStatus: d,
+    };
+    syncAddChip();
+    watchAddProgress(d.id);
+  } catch { /* no add in flight (or a 404) — nothing to resume */ }
+}
+
+/* ---------------------------------------------------------------- phases */
+
 function openAddArtist() {
-  $('#modal-box').innerHTML = `
-    <button class="modal-x" onclick="document.getElementById('modal').classList.add('hidden')">&times;</button>
-    <h2 style="margin:0 0 4px">Add a band</h2>
-    <p class="muted small" style="margin-top:0">Looks up MusicBrainz genres, fetches album art (Cover Art Archive → iTunes),
-      asks qwen4 to write the ACE-Music caption (style, voice, instruments), pulls reference tracks from iTunes,
-      computes pairings and adds the artist to the roster. Takes ~10–25 s.</p>
-    <label class="add-label">artist name</label>
-    <input id="add-name" type="text" placeholder="e.g. The Longest Johns" autocomplete="off">
-    <label class="add-label">style hint <span class="muted">(optional — what you know about their sound)</span></label>
-    <textarea id="add-hint" rows="3" placeholder="e.g. a cappella sea shanties, stacked male voices, stomp and clap"></textarea>
-    <div class="modal-actions" style="display:flex;gap:12px;align-items:center">
-      <button class="primary" id="add-go">add band</button>
-      <span id="add-status" class="muted small"></span>
+  const job = state.addJob;
+  $('#modal-box').classList.add('add-box');
+  $('#modal').classList.remove('hidden');
+  syncAddChip(); // the wizard is on screen — the chip would be a duplicate
+  if (job && job.phase === 'running') {
+    // re-attach to the live job: render from the last snapshot, then poll
+    renderAddRunning(job);
+    if (job.lastStatus) renderAddStatus(job.lastStatus);
+    watchAddProgress(job.id); // bumps addWatchGen, retires any older loop
+    return;
+  }
+  if (job && job.phase === 'error') { renderAddError(job); return; }
+  renderAddForm({}); // fresh form — a done job never survives a close
+}
+
+function renderAddForm(prefill = {}) {
+  addUiGen++;
+  const box = $('#modal-box');
+  box.classList.add('add-box');
+  box.innerHTML = `
+    <button type="button" class="modal-x" aria-label="Close">&times;</button>
+    <p class="add-eyebrow">Roster · New artist</p>
+    <h2 id="modal-title">Add a band</h2>
+    <p class="add-sub">We look up the band, fetch artwork and reference tracks, and draft a style caption. Usually 10–45 s.</p>
+    <div class="add-field">
+      <label for="add-name">Artist name</label>
+      <input id="add-name" autocomplete="off" placeholder="e.g. The Longest Johns">
+      <div class="add-examples" role="group" aria-label="Examples"><span>Try</span>
+        <button type="button" data-name="The Longest Johns">The Longest Johns</button>
+        <button type="button" data-name="Professor Elemental">Professor Elemental</button>
+      </div>
+    </div>
+    <div class="add-field">
+      <label for="add-hint">Style hint <span class="opt">optional</span></label>
+      <textarea id="add-hint" rows="3" placeholder="e.g. a cappella sea shanties, stacked male voices, stomp and clap"></textarea>
+      <p class="add-help">What you know about their sound — the caption writer uses it.</p>
+      <div class="add-examples" role="group" aria-label="Hint examples"><span>Try</span>
+        <button type="button" data-hint="a cappella sea shanties, stacked male voices">a cappella sea shanties, stacked male voices</button>
+        <button type="button" data-hint="brass-heavy steampunk folk">brass-heavy steampunk folk</button>
+        <button type="button" data-hint="80s synth pop, female vocal">80s synth pop, female vocal</button>
+      </div>
+    </div>
+    <p id="add-error" class="add-error" role="alert" hidden><span id="add-error-text"></span><span id="add-error-action"></span></p>
+    <div class="add-foot">
+      <button type="button" class="ghost" id="add-cancel">Cancel</button>
+      <button type="button" class="primary" id="add-go">Add band</button>
     </div>`;
   $('#modal').classList.remove('hidden');
-  $('#add-name').focus();
+  const nameEl = $('#add-name');
+  if (prefill.name) nameEl.value = prefill.name;
+  if (prefill.hint) $('#add-hint').value = prefill.hint;
+  box.querySelector('.modal-x').addEventListener('click', closeModal);
+  $('#add-cancel').addEventListener('click', closeModal);
   $('#add-go').addEventListener('click', submitAddArtist);
-  $('#add-name').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); submitAddArtist(); } });
+  nameEl.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); submitAddArtist(); } });
+  $$('.add-examples button', box).forEach(b => b.addEventListener('click', () => {
+    const byName = b.dataset.name !== undefined;
+    const el = byName ? nameEl : $('#add-hint');
+    el.value = byName ? b.dataset.name : b.dataset.hint;
+    el.focus();
+  }));
+  syncAddChip();
+  nameEl.focus();
+}
+
+/* Banner + optional inline action, shared by the form and error phases. */
+function showAddFormError(msg, actionLabel, onAction) {
+  const banner = $('#add-error');
+  if (!banner) return;
+  banner.hidden = false;
+  const txt = $('#add-error-text');
+  if (txt) txt.textContent = msg;
+  const slot = $('#add-error-action');
+  if (!slot) return;
+  slot.textContent = '';
+  if (actionLabel && onAction) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = actionLabel;
+    b.addEventListener('click', onAction);
+    slot.appendChild(b);
+  }
+}
+
+/* POST /api/artists/add failures → banner (with actions for duplicate/busy). */
+function addPostError(e) {
+  if (e.code === 'duplicate' && e.body && e.body.artist) {
+    const who = e.body.artist;
+    showAddFormError(`“${who}” is already in the roster`, 'Open artist', () => {
+      closeModal();
+      openArtist(who);
+    });
+  } else if (e.code === 'busy' && e.body && e.body.busy) {
+    const b = e.body.busy;
+    state.addJob = {
+      id: b.id, name: b.name, hint: '',
+      payload: { name: b.name, hint: '' }, phase: 'running', lastStatus: null,
+    };
+    showAddFormError(`an add is already running (${b.name})`, 'Watch it', () => {
+      if (state.addJob && state.addJob.id === b.id) {
+        renderAddRunning(state.addJob);
+        watchAddProgress(b.id);
+      }
+    });
+  } else {
+    showAddFormError(e.message || 'add failed');
+  }
 }
 
 async function submitAddArtist() {
-  const name = $('#add-name').value.trim();
-  const hint = $('#add-hint').value.trim();
+  const nameEl = $('#add-name');
+  if (!nameEl) return;
+  const name = nameEl.value.trim();
+  const hintEl = $('#add-hint');
+  const hint = hintEl ? hintEl.value.trim() : '';
   if (!name) return toast('artist name required');
-  const btn = $('#add-go'), st = $('#add-status');
-  btn.disabled = true;
-  st.textContent = 'looking up MusicBrainz, artwork, writing caption…';
+  const banner = $('#add-error');
+  if (banner) banner.hidden = true;
+  const btn = $('#add-go');
+  if (btn) btn.disabled = true;
+  let d;
   try {
-    const d = await api('/api/artists/add', { method: 'POST', body: JSON.stringify({ name, hint }) });
-    toast(`added ${d.artist.artist} — ${d.artist.style}`);
-    await loadCatalog();
-    const search = $('#roster-search');
-    if (search) { search.value = ''; search.dispatchEvent(new Event('input')); }
-    openArtist(d.artist.artist);
+    d = await api('/api/artists/add', { method: 'POST', body: JSON.stringify({ name, hint }) });
   } catch (e) {
-    st.textContent = e.message;
-    toast('add failed: ' + e.message);
-    btn.disabled = false;
+    if (btn) btn.disabled = false;
+    addPostError(e);
+    return;
   }
+  if (!d || !d.id) {
+    if (btn) btn.disabled = false;
+    showAddFormError('server did not return an add id');
+    return;
+  }
+  state.addJob = { id: d.id, name, hint, payload: { name, hint }, phase: 'running', lastStatus: null };
+  renderAddRunning(state.addJob);
+  watchAddProgress(d.id);
+}
+
+function renderAddRunning(job) {
+  addUiGen++;
+  const box = $('#modal-box');
+  box.classList.add('add-box');
+  box.innerHTML = `
+    <button type="button" class="modal-x" aria-label="Close">&times;</button>
+    <p class="add-eyebrow">Roster · New artist</p>
+    <h2 id="modal-title">Adding <strong id="add-run-name"></strong></h2>
+    <p class="add-sub" id="add-run-hint" hidden></p>
+    <div class="add-progress" id="add-progress">
+      <div class="add-prog-head">
+        <div><strong id="add-prog-state" tabindex="-1" aria-live="polite">Starting…</strong></div>
+        <span id="add-prog-time" class="add-prog-time"></span>
+      </div>
+      <div class="add-prog-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="add-prog-bar"><div class="add-prog-fill" id="add-prog-fill"></div></div>
+      <ol id="add-prog-steps" class="add-timeline"></ol>
+    </div>
+    <div class="add-foot">
+      <button type="button" class="ghost" id="add-close-run">Close — keeps running</button>
+    </div>`;
+  $('#modal').classList.remove('hidden');
+  const nameEl = $('#add-run-name');
+  if (nameEl) nameEl.textContent = job.name || '';
+  if (job.hint) {
+    const h = $('#add-run-hint');
+    if (h) { h.hidden = false; h.textContent = job.hint; }
+  }
+  box.querySelector('.modal-x').addEventListener('click', closeModal);
+  $('#add-close-run').addEventListener('click', closeModal);
+  syncAddChip();
+  const st = $('#add-prog-state');
+  if (st) st.focus();
+}
+
+/* Paint one status snapshot into the progress panel (no-op if detached). */
+function renderAddStatus(d) {
+  const steps = Array.isArray(d.steps) ? d.steps : [];
+  const stateEl = $('#add-prog-state');
+  if (stateEl) {
+    if (d.state === 'done') stateEl.textContent = 'Done';
+    else if (d.state === 'error') stateEl.textContent = 'Failed';
+    else {
+      const cur = steps.find(s => s.state === 'running');
+      stateEl.textContent = cur && cur.label ? `${cur.label}…` : 'Working…';
+    }
+  }
+  const list = $('#add-prog-steps');
+  if (list) {
+    steps.forEach((s, i) => {
+      let li = list.querySelector(`li[data-key="${CSS.escape(s.key || String(i))}"]`);
+      if (!li) {
+        li = document.createElement('li');
+        li.dataset.key = s.key || String(i);
+        const disc = document.createElement('span');
+        disc.className = 'add-disc';
+        const body = document.createElement('span');
+        body.className = 'add-step-body';
+        const label = document.createElement('span');
+        label.className = 'add-step-label';
+        body.appendChild(label);
+        li.append(disc, body);
+        list.appendChild(li);
+      }
+      li.className = 'state-' + (s.state || 'pending');
+      const disc = li.querySelector('.add-disc');
+      if (disc) {
+        disc.textContent = '';
+        if (s.state === 'running') {
+          const spin = document.createElement('span');
+          spin.className = 'add-spin';
+          disc.appendChild(spin);
+        } else {
+          disc.textContent = ADD_STEP_MARK[s.state] || String(i + 1);
+        }
+      }
+      const label = li.querySelector('.add-step-label');
+      if (label) label.textContent = s.label || s.key || '';
+      let detail = li.querySelector('.add-step-detail');
+      if (s.detail) {
+        if (!detail) {
+          detail = document.createElement('span');
+          detail.className = 'add-step-detail';
+          const body = li.querySelector('.add-step-body');
+          if (body) body.appendChild(detail);
+        }
+        detail.textContent = s.state === 'failed' ? shortAddError(s.detail) : s.detail;
+      } else if (detail) detail.remove();
+    });
+  }
+  const total = steps.length;
+  const completed = steps.filter(s => s.state === 'done' || s.state === 'skipped' || s.state === 'failed').length;
+  let pct = total ? Math.round(100 * completed / total) : 0;
+  if (d.state === 'running' && completed === 0) pct = 4;
+  if (d.state === 'done') pct = 100;
+  addProgSetFill(pct);
+  const bar = $('#add-prog-bar');
+  if (bar) bar.setAttribute('aria-valuenow', String(pct));
+  const t = $('#add-prog-time');
+  const ms = addElapsedMs(d);
+  if (t && ms != null) t.textContent = fmtElapsed(ms / 1000);
+}
+
+/* Poll /api/artists/add/status every 600 ms while state.addJob is this id.
+   Keeps running (for completion detection) when the modal is closed; the UI
+   is only painted while this watch's view is still attached. */
+function watchAddProgress(id) {
+  const gen = ++addWatchGen;
+  const ui = addUiGen;
+  const attached = () => gen === addWatchGen && ui === addUiGen && !!$('#add-progress');
+  if (state.addTimer) clearInterval(state.addTimer);
+  state.addTimer = setInterval(() => {
+    const t = $('#add-prog-time');
+    if (!t) return;
+    const job = state.addJob;
+    if (!job || job.id !== id || !job.lastStatus) return;
+    const ms = addElapsedMs(job.lastStatus);
+    if (ms != null) t.textContent = fmtElapsed(ms / 1000);
+  }, 1000);
+  const fail = msg => {
+    const job = state.addJob;
+    if (!job || job.id !== id) return;
+    job.phase = 'error';
+    job.errorMsg = msg;
+    if (state.addTimer) { clearInterval(state.addTimer); state.addTimer = null; }
+    if (attached()) renderAddError(job);
+    syncAddChip();
+    toast('add failed: ' + shortAddError(msg));
+  };
+  const succeed = d => {
+    const job = state.addJob;
+    if (!job || job.id !== id) return;
+    const r = d.result || {};
+    const artist = r.artist || {};
+    toast(`added ${artist.artist || job.name} — ${artist.style || ''}`);
+    if (state.addTimer) { clearInterval(state.addTimer); state.addTimer = null; }
+    loadCatalog().then(() => {
+      const s = $('#roster-search');
+      if (s) { s.value = ''; s.dispatchEvent(new Event('input')); }
+    }).catch(() => { /* catalog refresh is best-effort */ });
+    if (attached()) {
+      job.phase = 'done';
+      job.result = r;
+      renderAddDone(job);
+    } else {
+      // finished while the wizard was closed — never reopen it, just clean up
+      state.addJob = null;
+      syncAddChip();
+    }
+  };
+  (async () => {
+    let consecutive = 0;
+    while (state.addJob && state.addJob.id === id && gen === addWatchGen) {
+      let d;
+      try {
+        d = await api('/api/artists/add/status?id=' + encodeURIComponent(id));
+        consecutive = 0;
+      } catch (e) {
+        if (e.code === 'not_found' || e.status === 404) {
+          fail('add status was lost (did the server restart?)');
+          return;
+        }
+        consecutive++;
+        if (consecutive >= 5) { fail(String((e && e.message) || e)); return; }
+        await new Promise(r => setTimeout(r, 600));
+        continue;
+      }
+      if (!state.addJob || state.addJob.id !== id || gen !== addWatchGen) return;
+      state.addJob.lastStatus = d;
+      if (attached()) renderAddStatus(d);
+      if (d.state === 'done') { succeed(d); return; }
+      if (d.state === 'error') { fail(d.error || 'add failed'); return; }
+      await new Promise(r => setTimeout(r, 600));
+    }
+  })();
+}
+
+function renderAddError(job) {
+  addUiGen++;
+  const box = $('#modal-box');
+  box.classList.add('add-box');
+  box.innerHTML = `
+    <button type="button" class="modal-x" aria-label="Close">&times;</button>
+    <p class="add-eyebrow">Roster · New artist</p>
+    <h2 id="modal-title">Adding <strong id="add-run-name"></strong></h2>
+    <div class="add-progress failed" id="add-progress">
+      <div class="add-prog-head">
+        <div><strong id="add-prog-state" tabindex="-1" aria-live="polite">Failed</strong></div>
+        <span id="add-prog-time" class="add-prog-time"></span>
+      </div>
+      <div class="add-prog-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="add-prog-bar"><div class="add-prog-fill" id="add-prog-fill"></div></div>
+      <ol id="add-prog-steps" class="add-timeline"></ol>
+    </div>
+    <p id="add-error" class="add-error" role="alert"><span id="add-error-text"></span><span id="add-error-action"></span></p>
+    <div class="add-foot">
+      <button type="button" class="ghost" id="add-edit">Edit details</button>
+      <button type="button" class="primary" id="add-retry">Try again</button>
+    </div>`;
+  $('#modal').classList.remove('hidden');
+  const nameEl = $('#add-run-name');
+  if (nameEl) nameEl.textContent = job.name || '';
+  const txt = $('#add-error-text');
+  if (txt) txt.textContent = shortAddError(job.errorMsg);
+  box.querySelector('.modal-x').addEventListener('click', closeModal);
+  $('#add-edit').addEventListener('click', () => {
+    const payload = job.payload || { name: job.name || '', hint: job.hint || '' };
+    state.addJob = null;
+    renderAddForm(payload);
+  });
+  $('#add-retry').addEventListener('click', () => retryAdd(job));
+  if (job.lastStatus) renderAddStatus(job.lastStatus);
+  syncAddChip();
+  const retry = $('#add-retry');
+  if (retry) retry.focus();
+}
+
+async function retryAdd(job) {
+  const payload = job.payload || { name: job.name || '', hint: job.hint || '' };
+  if (!payload.name) { state.addJob = null; return renderAddForm({}); }
+  const btn = $('#add-retry');
+  if (btn) btn.disabled = true;
+  let d;
+  try {
+    d = await api('/api/artists/add', { method: 'POST', body: JSON.stringify(payload) });
+  } catch (e) {
+    if (btn) btn.disabled = false;
+    addPostError(e);
+    return;
+  }
+  if (!d || !d.id) {
+    if (btn) btn.disabled = false;
+    showAddFormError('server did not return an add id');
+    return;
+  }
+  state.addJob = { id: d.id, name: payload.name, hint: payload.hint, payload, phase: 'running', lastStatus: null };
+  renderAddRunning(state.addJob);
+  watchAddProgress(d.id);
+}
+
+function renderAddDone(job) {
+  addUiGen++;
+  const r = job.result || {};
+  const artist = r.artist || {};
+  const box = $('#modal-box');
+  box.classList.add('add-box');
+  box.innerHTML = `
+    <button type="button" class="modal-x" aria-label="Close">&times;</button>
+    <p class="add-eyebrow">Roster · New artist</p>
+    <div class="add-done">
+      <img class="add-done-art" alt="" hidden>
+      <div class="add-done-art placeholder" aria-hidden="true" hidden></div>
+      <div class="add-done-body">
+        <h3 id="modal-title"></h3>
+        <div class="add-done-style"></div>
+        <p class="add-done-caption"></p>
+        <div class="add-stats"></div>
+      </div>
+    </div>
+    <div class="add-foot">
+      <button type="button" class="ghost" id="add-again">Add another</button>
+      <button type="button" class="primary" id="add-view">View artist</button>
+    </div>`;
+  $('#modal').classList.remove('hidden');
+  const ph = box.querySelector('.add-done-art.placeholder');
+  if (r.art) {
+    const img = box.querySelector('img.add-done-art');
+    if (img) {
+      img.onerror = () => { img.hidden = true; if (ph) ph.hidden = false; };
+      img.src = r.art;
+      img.hidden = false;
+    } else if (ph) ph.hidden = false;
+  } else if (ph) {
+    ph.hidden = false;
+  }
+  const title = box.querySelector('#modal-title');
+  if (title) title.textContent = artist.artist || job.name || '';
+  const style = box.querySelector('.add-done-style');
+  if (style) style.textContent = artist.style || '';
+  const cap = box.querySelector('.add-done-caption');
+  if (cap) {
+    cap.textContent = artist.caption || '';
+    if (!cap.textContent) cap.hidden = true;
+  }
+  const stats = box.querySelector('.add-stats');
+  if (stats) {
+    [
+      `${r.tracks || 0} reference tracks`,
+      `${(r.genres || []).length} genres`,
+      `${(r.pairings || []).length} pairings`,
+    ].forEach(txt => {
+      const c = document.createElement('span');
+      c.className = 'chip';
+      c.textContent = txt;
+      stats.appendChild(c);
+    });
+  }
+  box.querySelector('.modal-x').addEventListener('click', closeModal);
+  $('#add-again').addEventListener('click', () => {
+    state.addJob = null;
+    syncAddChip();
+    renderAddForm({});
+  });
+  $('#add-view').addEventListener('click', () => {
+    const name = artist.artist || job.name;
+    state.addJob = null;
+    closeModal();
+    loadCatalog().catch(() => {});
+    const s = $('#roster-search');
+    if (s) { s.value = ''; s.dispatchEvent(new Event('input')); }
+    openArtist(name);
+  });
+  syncAddChip();
+  const view = $('#add-view');
+  if (view) view.focus();
 }
 
 async function openArtist(name) {
   const d = await api('/api/artist/' + encodeURIComponent(name));
   const a = d.artist;
+  $('#modal-box').classList.remove('add-box');
   const chips = (field, label) => {
     const v = a[field];
     if (!v || (Array.isArray(v) && !v.length)) return '';
@@ -345,10 +864,10 @@ async function openArtist(name) {
       </div>`).join('')
     : '';
   $('#modal-box').innerHTML = `
-    <button class="modal-x" onclick="document.getElementById('modal').classList.add('hidden')">&times;</button>
+    <button type="button" class="modal-x" aria-label="Close">&times;</button>
     <div class="modal-head">
       ${d.art ? `<img class="modal-art" src="${d.art}" alt="">` : ''}
-      <div><h2>${esc(a.artist)}</h2><div class="modal-style">${esc(a.style || '')}</div>
+      <div><h2 id="modal-title">${esc(a.artist)}</h2><div class="modal-style">${esc(a.style || '')}</div>
       <div class="muted">${a.entries} tracks · ${a.unique_titles} unique</div></div>
     </div>
     <p class="modal-caption">${esc(a.caption || '')}</p>
@@ -365,9 +884,10 @@ async function openArtist(name) {
       <button class="primary" id="modal-fuse">Use in Fusion →</button>
     </div>`;
   $('#modal').classList.remove('hidden');
+  $('#modal-box .modal-x').addEventListener('click', closeModal);
   $$('#modal-box [data-attr]').forEach(b => b.addEventListener('click', () => openArtist(b.dataset.attr)));
   $('#modal-fuse').addEventListener('click', () => {
-    $('#modal').classList.add('hidden');
+    closeModal();
     switchTab('fusion');
     // artist-first handoff: focus this artist, show everyone crossable with them
     setSrc('artist');
@@ -1620,7 +2140,8 @@ function bindUI() {
   $('#lib-rows').addEventListener('click', onTrackListClick);
   $('#picker-rows').addEventListener('click', onTrackListClick);
 
-  $('#modal').addEventListener('click', e => { if (e.target.id === 'modal') $('#modal').classList.add('hidden'); });
+  $('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeModal(); });
+  $('#add-chip')?.addEventListener('click', openAddArtist);
   $('#cover-grid').addEventListener('click', e => {
     const b = e.target.closest('.cover-open');
     if (b) openLightbox(b.dataset.url, b.dataset.id, b.dataset.kind,
@@ -1689,7 +2210,8 @@ function bindUI() {
 
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') {
-      $('#modal').classList.add('hidden'); closeLightbox(); closeJobModal();
+      if (addModalOpen()) closeModal();
+      closeLightbox(); closeJobModal();
       if (state.pickerOpen) closeLibraryPicker();
     }
   });
