@@ -1807,12 +1807,13 @@ class Handler(BaseHTTPRequestHandler):
             # fresh coverage counts straight from disk — the UI decides from
             # these whether to show the setup card, even before any run
             st['coverage'] = provision.coverage(REPO)
-            # art_attempted: artists whose art step ran to a terminal state
-            # (ok OR 'missing' = attempted, nothing found). It comes from the
-            # run record, not the disk: a band with no CAA/iTunes cover keeps
-            # coverage.art < total forever, so card completion is decided on
-            # "every artist attempted", not "every file present".
-            st['art_attempted'] = (st.get('per_step') or {}).get('art', {}).get('done', 0)
+            # art_attempted: artists whose artwork is resolved — a usable file
+            # on disk OR an art attempt recorded in art_tried (attempted,
+            # nothing found). A band with no CAA/iTunes cover keeps
+            # coverage.art < total forever, so completion is decided on
+            # "every artist resolved", not "every file present".
+            tried = st.get('art_tried') or (st.get('completed') or [])
+            st['art_attempted'] = provision.art_resolved(REPO, tried)
             return self._json(st)
         if p == '/api/radio/playlist':
             with RADIO_LOCK:
