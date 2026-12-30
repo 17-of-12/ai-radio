@@ -2346,7 +2346,12 @@ function bindUI() {
   for (const id of ['#free-a', '#free-b'])
     $(id).addEventListener('change', e => {
       const v = e.target.value.trim();
-      if (state.byName[v]) { if (id === '#free-a') setPair(v, state.curB); else setPair(state.curA, v); }
+      if (!state.byName[v]) return;
+      const a = id === '#free-a' ? v : state.curA;
+      const b = id === '#free-b' ? v : state.curB;
+      // once both sides are set, draft the caption/lyrics like any other pair pick
+      if (a && b) { state.captionEdited = false; setPair(a, b, state.lead || 'a', true); }
+      else { if (id === '#free-a') setPair(v, state.curB); else setPair(state.curA, v); }
     });
 
   // clicking either artist's card (or pressing Enter/Space on it) selects

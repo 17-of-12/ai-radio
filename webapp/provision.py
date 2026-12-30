@@ -73,6 +73,9 @@ def blank_status(total=0):
         'elapsed_s': 0.0, 'eta_s': None,
         'errors': [], 'log': [],
         'completed': [],
+        # roster names whose artwork was attempted (found or confirmed missing)
+        # across runs, so a band with no cover is never retried forever.
+        'art_tried': [],
     }
 
 
@@ -121,6 +124,50 @@ def coverage(catalog_dir):
         if (m.get('about') or '').strip():
             n_about += 1
     return {'art': n_art, 'links': n_links, 'about': n_about, 'total': total}
+
+
+def _has_art(art_dir, name):
+    p = os.path.join(art_dir, slug(name) + '.jpg')
+    return os.path.isfile(p) and os.path.getsize(p) > ART_MIN_BYTES
+
+
+def art_resolved(catalog_dir, art_tried):
+    """How many roster artists are resolved for artwork: a usable file on disk
+    OR an art attempt recorded in art_tried (attempted, nothing found)."""
+    roster = read_jsonl(os.path.join(catalog_dir, 'fusion', 'artists.jsonl'))
+    art_dir = os.path.join(catalog_dir, 'art')
+    tried = {str(n) for n in (art_tried or [])}
+    n = 0
+    for r in roster:
+        name = r['artist']
+        if _has_art(art_dir, name) or name in tried:
+            n += 1
+    return n
+
+
+def plan_work(catalog_dir, prev_status=None):
+    """The artists that actually need work, in roster order. Each entry is
+    {name, art, links, about} for the missing steps only; fully covered
+    artists are skipped — a backfill of 4 missing items processes 4 artists,
+    not the whole roster."""
+    prev = prev_status if prev_status is not None else {}
+    roster = read_jsonl(os.path.join(catalog_dir, 'fusion', 'artists.jsonl'))
+    meta = read_meta(os.path.join(catalog_dir, 'fusion'))
+    art_dir = os.path.join(catalog_dir, 'art')
+    # older status files only tracked 'completed'; those artists already ran
+    # the art step, so treat them as tried for artwork too.
+    tried = {str(n) for n in (prev.get('art_tried') or [])}
+    tried |= {str(n) for n in (prev.get('completed') or [])}
+    work = []
+    for r in roster:
+        name = r['artist']
+        m = meta.get(name) or {}
+        need_art = (not _has_art(art_dir, name)) and name not in tried
+        need_links = m.get('mb_status') not in ('ok', 'not_found')
+        need_about = not (m.get('about') or '').strip()
+        if need_art or need_links or need_about:
+            work.append({'name': name, 'art': need_art, 'links': need_links, 'about': need_about})
+    return work, tried
 
 
 def load_mbid_catalog(catalog_dir):
@@ -215,28 +262,41 @@ class ProvisionWorker:
             self._llm_model = llm_model
             self._ema = None
             self._stop = threading.Event()
-            roster = read_jsonl(os.path.join(catalog_dir, 'fusion', 'artists.jsonl'))
-            names = [r['artist'] for r in roster]
-            name_set = set(names)
             prev = load_status(data_dir)
-            # Resume: never redo an artist the status file says is done
-            # (crashed mid-run, stopped early, or a fully finished run — a
-            # re-start of a finished run is a no-op walk). Fresh state only
-            # when there is no status file at all.
-            completed = [n for n in (prev.get('completed') or []) if n in name_set]
-            st = blank_status(len(names))
+            work, tried = plan_work(catalog_dir, prev)
+            n_art = sum(1 for w in work if w['art'])
+            n_links = sum(1 for w in work if w['links'])
+            n_about = sum(1 for w in work if w['about'])
+            roster_names = {r['artist'] for r in read_jsonl(os.path.join(catalog_dir, 'fusion', 'artists.jsonl'))}
+            st = blank_status(len(work))
+            st['art_tried'] = sorted(n for n in tried if n in roster_names)
             if prev:
-                st['per_step'] = prev.get('per_step') or st['per_step']
                 st['errors'] = (prev.get('errors') or [])[-ERRORS_KEEP:]
                 st['log'] = (prev.get('log') or [])[-LOG_KEEP:]
+            self._data_dir = data_dir
+            self._catalog_dir = catalog_dir
+            self._llm_api = llm_api
+            self._llm_model = llm_model
+            if not work:
+                st['running'] = False
+                st['started'] = time.time()
+                st['finished'] = st['started']
+                self._state = st
+                self._log('nothing to provision — every artist already has art, links and about')
+                save_status(data_dir, st)
+                return True
+            self._ema = None
+            self._stop = threading.Event()
+            self._work = {w['name']: w for w in work}
             st['running'] = True
             st['started'] = time.time()
             st['finished'] = None
-            st['done'] = len(completed)
-            st['completed'] = completed
+            st['done'] = 0
+            st['completed'] = []
             self._state = st
-            self._log(f'start: {len(names)} artists, {len(completed)} already done — '
-                      f'{len(names) - len(completed)} to provision (catalog={catalog_dir})')
+            self._log(f'start: {len(work)} artists need work '
+                      f'(art {n_art} · links {n_links} · about {n_about}) — '
+                      f'{len(roster_names) - len(work)} already covered (catalog={catalog_dir})')
             self._publish()
             self._thread = threading.Thread(target=self._run, daemon=True)
             self._thread.start()
@@ -419,6 +479,9 @@ class ProvisionWorker:
             mbid_catalog = load_mbid_catalog(self._catalog_dir)
             completed = set(st['completed'])
             ps = st['per_step']
+            work = getattr(self, '_work', None) or {}
+            art_tried = set(st.get('art_tried') or [])
+            total_roster = len(roster)
             for rec in roster:
                 if self._stop.is_set():
                     self._log(f'stop requested — halting at {st["done"]}/{st["total"]} '
@@ -427,14 +490,19 @@ class ProvisionWorker:
                 name = rec['artist']
                 if name in completed:
                     continue
+                needs = work.get(name)
+                if needs is None:
+                    continue  # not in this run's work set
                 t0 = time.time()
-                st['current'] = {'artist': name, 'step': 'art'}
-                self._publish()
-
-                got = self._step_art(rec, meta, art_dir, mbid_catalog)
-                ps['art']['done'] += 1
-                ps['art']['ok' if got else 'missing'] += 1
-                self._publish()
+                if needs.get('art'):
+                    st['current'] = {'artist': name, 'step': 'art'}
+                    self._publish()
+                    got = self._step_art(rec, meta, art_dir, mbid_catalog)
+                    ps['art']['done'] += 1
+                    ps['art']['ok' if got else 'missing'] += 1
+                    art_tried.add(name)
+                    st['art_tried'] = sorted(art_tried)
+                    self._publish()
 
                 st['current'] = {'artist': name, 'step': 'links'}
                 self._publish()
@@ -459,7 +527,7 @@ class ProvisionWorker:
 
                 completed.add(name)
                 st['completed'] = list(completed)
-                st['done'] = len(completed & set(self._roster_by_name))
+                st['done'] = len(completed)
                 # EMA of per-artist wall time (the ETA basis)
                 dt = time.time() - t0
                 self._ema = dt if self._ema is None else 0.7 * self._ema + 0.3 * dt
