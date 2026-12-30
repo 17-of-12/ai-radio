@@ -237,6 +237,12 @@ for d in (DATA, os.path.join(DATA, 'audio'), os.path.join(DATA, 'covers'),
           RADIO_DIR, os.path.join(RADIO_DIR, 'tracks'),
           os.path.join(RADIO_DIR, 'assets', 'covers')):
     os.makedirs(d, exist_ok=True)
+try:
+    # jobs.json carries private prompts/lyrics/labels and sessions.json carries
+    # session tokens; keep the whole data directory private to the service user
+    os.chmod(DATA, 0o700)
+except OSError:
+    pass
 
 # Library backup: every rendered track is copied out of the app's data tree
 # into ARCHIVE (default ~/.local/share/ai-radio/library) — wav/, mp3/
@@ -875,6 +881,10 @@ def jobs_save():
             os.fsync(f.fileno())
         except OSError:
             pass
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
     os.replace(tmp, JOBS_FILE)
 
 
@@ -1463,6 +1473,10 @@ def radio_playlist_save(ids):
     tmp = RADIO_PL_FILE + '.tmp'
     with open(tmp, 'w') as f:
         json.dump(kept, f)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
     os.replace(tmp, RADIO_PL_FILE)
     return kept
 

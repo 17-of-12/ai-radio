@@ -151,8 +151,9 @@ class ServerHardeningTests(unittest.TestCase):
 
     def test_hardening_constants_and_password_change_invalidates_session(self):
         setup = (
-            "import sys, json, time; sys.path.insert(0, 'webapp'); import server; "
+            "import os, sys, json, time; sys.path.insert(0, 'webapp'); import server; "
             "server.SESSIONS['tok'] = time.time(); "
+            "assert oct(os.stat(server.DATA).st_mode & 0o777) == '0o700', oct(os.stat(server.DATA).st_mode & 0o777); "
             "now = time.time(); server.SESSIONS.update({f't{i}': now - i for i in range(100)}); "
             "server.SESSIONS['expired'] = now - server.SESSION_TTL_S - 10; "
             "server.sessions_save(); server.SESSIONS.clear(); server.sessions_load(); "

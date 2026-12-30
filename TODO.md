@@ -124,6 +124,18 @@ Exposure/planning rules live in [AGENTS.md](AGENTS.md).
   already gone from the live job store before the re-roll step (archive library retains its
   wav/mp3/png/meta), so re-roll was verified via UI/API in the sandbox and the button is live
   on all 62 finished cards.
+- [x] **Post-release hardening pass (PR #22/#23).** Added same-origin Origin/Referer
+  enforcement and JSON `Content-Type`/object requirements on POST, typed/length-bounded
+  request fields with 400s instead of dropped connections, session cap/prune (64 tokens,
+  7-day TTL), no-store + Retry-After on auth responses, Permissions-Policy /
+  X-Permitted-Cross-Domain-Policies / CORP / HSTS headers, restored cross-origin iframe
+  embedding of the public `/radio/` player (`frame-ancestors *`, no XFO) while the desk
+  stays `SAMEORIGIN` + `frame-ancestors 'self'`, HTTPS redirect allowlist and MusicBrainz
+  link host allowlists in `add_artist.py`, and `DATA_DIR` 0700 with 0600 jobs/playlist files.
+  Live audit confirmed desk vs public headers, login no-store/Secure cookie, 403 cross-origin,
+  415 text/plain, 400 non-object/invalid fields, embedded public player loading 32 rows with
+  header hidden, 32 unclipped desk titles, 62 Queue cards, PWA installability errors [], and
+  no console errors.
 
 ## Housekeeping notes for daily agents
 
