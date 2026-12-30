@@ -508,6 +508,14 @@ class DeskTests(unittest.TestCase):
             self.assertNotRegex(html, r'\son[a-z]+\s*=',
                                 f'{rel} has an inline event handler')
             self.assertNotIn('<style', html, f'{rel} has an inline style block')
+        # the public iframe embed is listen-only: embed.js must add the
+        # embedded styling class but NEVER set RADIO_DESK (which would enable
+        # desk manage-mode controls whose postMessage the external parent
+        # cannot handle)
+        with open(os.path.join(REPO, 'webapp/radio/assets/embed.js'), encoding='utf-8') as f:
+            embed_js = f.read()
+        self.assertIn("classList.add('embedded')", embed_js)
+        self.assertNotRegex(embed_js, r'window\.RADIO_DESK\s*=')
         # test harness is not published under /radio/
         st, _, _ = request('GET', '/radio/test-player-info.js')
         self.assertEqual(st, 404, 'test harness must not be served publicly')

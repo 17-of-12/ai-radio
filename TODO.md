@@ -136,6 +136,11 @@ Exposure/planning rules live in [AGENTS.md](AGENTS.md).
   415 text/plain, 400 non-object/invalid fields, embedded public player loading 32 rows with
   header hidden, 32 unclipped desk titles, 62 Queue cards, PWA installability errors [], and
   no console errors.
+- [x] **0.1.0 embed fix.** `embed.js` must not set `RADIO_DESK` when framed: external
+  iframe embeds of `/radio/` are listen-only, while desk manage mode is inline
+  (`RADIO_INLINE`). The harness now executes `embed.js` and checks a plain framed embed has
+  info/download buttons but no desk-add, drag/remove controls or "Open in fusion desk"
+  link; the contract suite asserts `embed.js` never assigns `window.RADIO_DESK`.
 
 ## Housekeeping notes for daily agents
 
@@ -177,7 +182,7 @@ ships through the release pipeline below; janitorial passes should keep these in
 - **PWA is manifest-only by design.** `manifest.webmanifest` + icons, no service worker,
   no Cache API, no offline cache — do not add versioned caching. Installability needs
   HTTPS; `RADIO_PUBLIC=0` has no in-app login for an installed instance (documented).
-- **Test commands:** `node webapp/radio/test-player-info.js` (173 checks),
+- **Test commands:** `node webapp/radio/test-player-info.js` (178 checks),
   `python3 webapp/tests/run_all.py` (contract suite + unit + cover-isolation +
   player harness + radio-validate), `python3 -m py_compile webapp/*.py backends/*.py backends/stubs/*.py`,
   `python3 backends/check.py` against the stubs (`python3 backends/stubs/serve.py`).

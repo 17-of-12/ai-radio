@@ -11,7 +11,7 @@
       "dir": "webapp/radio",
       "expected": {
         "player-info.css": "a67d8ed225d402ffd066646dde9b92795dfdc4cc83d0f9db5bf7d6d52054cedf",
-        "player-info.js": "e8bc7788733639aa584f6205cc986f6a51474246e52ce07d810715288234071d"
+        "player-info.js": "2b4181ba1a5630fd50a8d0e8ce85944fcb6398f2c4431691cd9133552125961e"
       }
     }
   }
