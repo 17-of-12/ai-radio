@@ -99,6 +99,41 @@ From the AGENTS.md file map:
 | Player test harness | `webapp/radio/test-player-info.js` |
 | Reference backend configs and scripts | `backends/` |
 
+### 2.1 Desk static modules
+
+The desk UI (`webapp/static/`) is classic scripts sharing one global scope — no
+build step, no framework. `app.js` is the orchestrator (boot/login, job
+polling, tab switching, global binds); the tab code lives in the `desk-*.js`
+modules:
+
+| Module | Contents |
+| --- | --- |
+| `desk-core.js` | desk globals (`$`, `$$`, `state`), `api`/`toast`/`esc` helpers, overlay focus management |
+| `desk-catalog.js` | artist lookups, roster grid, cover selects, artist/attribution helpers |
+| `desk-roster.js` | first-run setup card, add-band wizard, artist detail modal |
+| `desk-fusion.js` | pair selection, caption/lyrics drafting, the render action, in-place render result card |
+| `desk-queue.js` | Queue tab job cards, ops/full-history/search views, job-list delegation |
+| `desk-jobs.js` | cover pipeline, job detail modal, lightbox, playback memory |
+| `desk-radio.js` | Library tab, published-player controls, inline-player message handling |
+| `app.js` | orchestrator: boot/login, `startPolling`/`pollJobs`, `switchTab`, `bindNavControls`, `bindGlobalKeys`, `bindUI` |
+
+Load order is fixed in `index.html` and each module's header banner lists its
+public API: `bootstrap.js` → `/radio/*` (playlist, vendored bundle,
+`player-info.js`) → `radio-validate.js` → `queue-view.js` → `desk-core.js` →
+`desk-catalog.js` → `desk-roster.js` → `desk-fusion.js` → `desk-queue.js` →
+`desk-jobs.js` → `desk-radio.js` → `app.js`. Because the scripts share one
+scope, every function and top-level `const`/`let` is defined in exactly one
+module, and a module may call another module's functions only inside function
+bodies (call time) — never in top-level statements.
+
+New static JS must be added, in the same commit, to **both** the static
+allowlist tuple and the ctype map (`'application/javascript'`) in
+`server.py` — `test_desk.py` parses the script list from `index.html`
+dynamically, but serving is allowlist-based. `node webapp/tests/test_desk_scripts.js`
+is the safety net: every `<script src>` resolves, each desk module compiles on
+its own, the concatenation in load order compiles (no duplicate top-level
+`const`/`let`), and no two modules define the same top-level function name.
+
 - `server.py` is a single-file stdlib `http.server` app: the desk routes
   (`do_GET`/`do_POST`), the music/cover/lyrics workers, the job store
   (`DATA_DIR/jobs.json`, with corrupt-file recovery that moves a bad file to
@@ -176,9 +211,28 @@ read by the app process from the environment that starts `webapp/server.py`
 | `ARCHIVE_DIR` | `~/.local/share/ai-radio/library` | `server.py` — backup copies of tracks, kept after job deletion |
 | `RADIO_DIR` | `webapp/radio` | `server.py` + export — player files and exported tracks |
 | `MUSIC_API` | unset | music worker — service accepting `POST /v1/tasks/run`, WAV in JSON |
+| `MUSIC_BUSY_TIMEOUT_MS` | `30000` | music worker — top-level `busy_timeout_ms` sent on `POST /v1/tasks/run` to shorten inference-lock waits (`0` omits the field) |
+| `MUSIC_RECOVERY_CMD` | empty | music worker — optional restart command (argv, no shell; must restart the backend synchronously, e.g. `systemctl restart <unit>`, not `--no-block`) run when the backend answers a parsed `server_busy` 503; empty disables auto-restart |
+| `MUSIC_RECOVERY_COOLDOWN_S` | `600` | music worker — minimum seconds between recovery attempts |
+| `MUSIC_RECOVERY_TIMEOUT_S` | `90` | music worker — timeout for the recovery command itself |
+| `MUSIC_RECOVERY_WAIT_S` | `120` | music worker — how long to poll `GET {MUSIC_API}/health` for `status: ok` after the command succeeds |
 | `IMAGE_API` | unset | cover pipeline — ComfyUI server for the cover workflow |
 | `LLM_API` | unset | lyrics/titles — OpenAI-compatible `POST /v1/chat/completions` |
 | `LLM_MODEL` | `qwen4-35b-a3b` | chat model id sent to `LLM_API` |
+
+The `MUSIC_RECOVERY_*` knobs trigger **only** on a parsed HTTP 503 whose JSON
+`error.type` is `server_busy` from `MUSIC_API` — never on render age, queue
+length, or the elapsed time of an in-flight request, so a legitimate long
+render can never cause a backend restart. See `classify_music_busy` and
+`recover_music_backend` in `server.py`. The numeric knobs are read through
+`_env_int` with safe bounds — cooldown 0–86400 s, command timeout 1–3600 s,
+health wait 0–3600 s, busy timeout 0–300000 ms — malformed values fall back
+to the defaults and out-of-range values clamp, so a stray setting can neither
+wedge a worker nor overflow an int. The recovery command runs in its own
+process session with stdout/stderr discarded (only its basename and exit code
+are logged) and its whole process group is killed on timeout; the render
+watchdog stands down while recovery runs and is still watching for the single
+retry.
 
 ## 6. Mechanical contracts (C1-C6)
 
@@ -225,8 +279,12 @@ mode.
 - The canonical full gate is `python3 webapp/tests/run_all.py` from the repo
   root (dev tree or release tree): Python contract tests (`test_desk.py`), unit
   checks (`test_units.py`), cover-isolation, job-store recovery
-  (`test_job_store_recovery.py`), the Node player harness
-  (`webapp/radio/test-player-info.js`) and `test_radio_validate.js`. Stdlib-only,
+  (`test_job_store_recovery.py`), music wedge-detector recovery
+  (`test_music_recovery.py` — in-process fake backend on loopback, including
+  the render-watchdog/recovery coordination cases), the Node player harness
+  (`webapp/radio/test-player-info.js`), `test_radio_validate.js`, the queue-view
+  suite (`test_queue_view.js`) and the desk script-load safety net
+  (`test_desk_scripts.js`). Stdlib-only,
   stub backends, no GPU; any failure exits non-zero.
 - The player harness also accepts a real player directory (non-empty
   `playlist.js` + `radio-info.json`) as `argv[2]`.

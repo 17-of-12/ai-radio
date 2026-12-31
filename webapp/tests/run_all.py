@@ -10,8 +10,9 @@ Usage (from the repo root, dev tree or release tree):
 Runs the unit, contract, cover-isolation, player and JS-validator suites; all must pass:
 
   1. The python3 unittest contract suite (test_desk.py), unit checks (test_units.py),
-     cover-isolation and job-store recovery suites against a
-     throwaway desk server. The server is hermetic: DATA_DIR, RADIO_DIR,
+     cover-isolation, job-store recovery and music wedge-detector recovery
+     (test_music_recovery.py — in-process fake backend on loopback) suites
+     against a throwaway desk server. The server is hermetic: DATA_DIR, RADIO_DIR,
      ARCHIVE_DIR and RADIO_PASSWORD_FILE all live under a /tmp scratch dir,
      so the tree's real job store (webapp/data) and the library
      (~/.local/share/ai-radio) are never touched. The backends are the
@@ -23,7 +24,8 @@ Runs the unit, contract, cover-isolation, player and JS-validator suites; all mu
   2. The player harness (node webapp/radio/test-player-info.js), run from
      the repo root per AGENTS.md. It reads the exported playlist.js +
      radio-info.json read-only when both are present, else its built-in
-     fixtures; plus the pure JS radio-validate and queue-view suites.
+     fixtures; plus the pure JS radio-validate and queue-view suites and the
+     desk script-load safety net (test_desk_scripts.js).
 
 Any failure exits non-zero. The scratch dir and both subprocesses are
 cleaned up on every exit path.
@@ -175,6 +177,15 @@ def main():
         print(f'ai-radio tests: job-store recovery suite {"PASSED" if ok1c else "FAILED"} '
               f'(exit {r1c.returncode})', flush=True)
 
+        # -- suite 1d: music wedge-detector recovery integration (in-process
+        #    fake backend on 127.0.0.1; no real music service or network)
+        r1d = subprocess.run([sys.executable, os.path.join(TESTS, 'test_music_recovery.py')],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        sys.stdout.write(r1d.stdout)
+        ok1d = r1d.returncode == 0
+        print(f'ai-radio tests: music-recovery suite {"PASSED" if ok1d else "FAILED"} '
+              f'(exit {r1d.returncode})', flush=True)
+
         # -- suite 2: node player harness (repo root, per AGENTS.md)
         r2 = subprocess.run([node, 'webapp/radio/test-player-info.js'], cwd=REPO,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -199,7 +210,16 @@ def main():
         print(f'ai-radio tests: queue-view suite {"PASSED" if ok2c else "FAILED"} '
               f'(exit {r2c.returncode})', flush=True)
 
-        if not (ok1 and ok1a and ok1b and ok1c and ok2 and ok2b and ok2c):
+        # -- suite 2d: desk script-load safety net (compile, concatenate,
+        #    duplicate top-level names, referenced files exist on disk)
+        r2d = subprocess.run([node, 'webapp/tests/test_desk_scripts.js'], cwd=REPO,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        sys.stdout.write(r2d.stdout)
+        ok2d = r2d.returncode == 0
+        print(f'ai-radio tests: desk-scripts suite {"PASSED" if ok2d else "FAILED"} '
+              f'(exit {r2d.returncode})', flush=True)
+
+        if not (ok1 and ok1a and ok1b and ok1c and ok1d and ok2 and ok2b and ok2c and ok2d):
             print('--- throwaway desk server output (diagnostics) ---', flush=True)
             try:
                 desk.terminate()

@@ -107,8 +107,11 @@ on 127.0.0.1 pointed at the stub backends (`backends/stubs/serve.py`), with
 every writable dir under a /tmp scratch dir that it deletes afterwards. The
 python3 suites cover the contract tests (auth, catalog, fusion draft, render
 round-trip, radio publish/export, headers/Host/framing/CSRF), unit checks,
-cover isolation and job-store recovery; the node half runs the player harness
-(`webapp/radio/test-player-info.js`) and the reorder validator. All suites
+cover isolation, job-store recovery and music wedge-detector recovery
+(`test_music_recovery.py`, in-process fake backend on loopback); the node half
+runs the player harness (`webapp/radio/test-player-info.js`), the reorder
+validator, the queue-view suite and the desk script-load safety net
+(`test_desk_scripts.js`). All suites
 must pass; any failure exits non-zero.
 
 ## Check the requested services
