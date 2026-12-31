@@ -218,10 +218,15 @@ Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 
   <!-- QUEUE -->
   <section id="tab-queue" class="tabpage hidden">
-    <div class="toolbar">
-      <span class="muted">One render at a time per backend (both GPUs are single-slot). Long renders are normal: a 3-minute song takes ~5-9 min.</span>
+    <div class="toolbar queue-toolbar">
+      <div class="seg queue-seg" id="queue-seg" role="group" aria-label="queue view">
+        <button type="button" class="active" data-qf="ops">Active &amp; recent</button>
+        <button type="button" data-qf="all">All history</button>
+      </div>
+      <input type="search" id="queue-search" placeholder="search jobs — title, artist, id, caption…" aria-label="Search queue jobs">
       <span class="muted small">auto-refreshes</span>
     </div>
+    <p class="muted small queue-note">One render at a time per backend (both GPUs are single-slot). Long renders are normal: a 3-minute song takes ~5-9 min.</p>
     <div id="job-history-note" class="muted small job-history-note hidden"></div>
     <div id="job-list" class="job-list"></div>
   </section>
@@ -356,6 +361,7 @@ Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
     <div id="lightbox-sources" class="lightbox-sources hidden"></div>
     <div class="lightbox-actions">
       <a id="lightbox-dl" download>download png</a>
+      <button type="button" id="lightbox-job" class="small hidden">job details</button>
       <button id="lightbox-del" class="small danger">delete</button>
       <button id="lightbox-close" class="small">close</button>
     </div>
@@ -416,6 +422,7 @@ Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 <script src="/radio/assets/radio.js"></script>
 <script src="/radio/player-info.js?v=12"></script>
 <script src="/radio-validate.js"></script>
+<script src="/queue-view.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

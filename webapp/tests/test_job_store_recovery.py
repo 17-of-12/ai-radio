@@ -263,6 +263,7 @@ class JobStoreRecoveryTests(unittest.TestCase):
         # JOBS is a map of job_id -> record; the key must be the id itself
         stuck = {stuck_id: {'id': stuck_id, 'kind': 'music',
                                          'status': 'rendering',
+                                         'cover_status': 'rendering',
                                          'created': now - 60, 'started': now - 30,
                                          'label': 'Stuck Render'}}
         with open(os.path.join(self.scratch, 'data', 'jobs.json'), 'w') as f:
@@ -277,6 +278,9 @@ class JobStoreRecoveryTests(unittest.TestCase):
                          f'restart: {job.get("status")!r} {job.get("error")!r}')
         self.assertEqual(job.get('error'), 'interrupted by server restart',
                          f'wrong restart error: {job.get("error")!r}')
+        self.assertEqual(job.get('cover_status'), 'failed',
+                         f"stuck cover not downgraded after restart: {job.get('cover_status')!r}")
+        self.assertEqual(job.get('cover_error'), 'interrupted by server restart')
         st, _, body = request(self.base, 'GET', '/api/jobs', cookie=self.cookie)
         self.assertEqual(st, 200)
         for j in json.loads(body):

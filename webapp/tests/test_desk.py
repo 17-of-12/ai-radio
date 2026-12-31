@@ -409,6 +409,7 @@ class DeskTests(unittest.TestCase):
         # behind it) reference must resolve unauthenticated
         assets = ['/style.css', '/app.js', '/bootstrap.js', '/radio-validate.js', '/radio-inline.css',
                   '/radio/playlist.js', '/radio/assets/radio.js',
+                  '/queue-view.js',
                   '/radio/player-info.js?v=12', '/radio/assets/style.css',
                   '/radio/assets/geist.woff2', '/radio/assets/reactor.jpg',
                   '/radio/manifest.webmanifest',
@@ -565,10 +566,34 @@ class DeskTests(unittest.TestCase):
         self.assertIsInstance(doc.get('jobs'), list)
         self.assertIsInstance(doc.get('total'), int)
         self.assertIsInstance(doc.get('hidden'), int)
-        self.assertEqual(doc['hidden'], max(0, doc['total'] - 200))
+        self.assertEqual(doc['hidden'], max(0, doc['total'] - len(doc['jobs'])))
         if doc['total'] <= 200:
             self.assertEqual(doc['hidden'], 0)
         self.assertLessEqual(len(doc['jobs']), 200)
+        active = sum(1 for j in doc['jobs']
+                     if j.get('status') in ('queued', 'rendering')
+                     or (j.get('kind') == 'music'
+                         and j.get('cover_status') in ('queued', 'rendering')))
+        st, _, body = request('GET', '/api/jobs?meta=1&limit=1', cookie=COOKIE)
+        self.assertEqual(st, 200)
+        d1 = json.loads(body)
+        self.assertEqual(d1['total'], doc['total'])
+        self.assertLessEqual(len(d1['jobs']), 1 + active)
+        st, _, body = request('GET', '/api/jobs?limit=1', cookie=COOKIE)
+        self.assertEqual(st, 200)
+        self.assertIsInstance(json.loads(body), list)
+        self.assertLessEqual(len(json.loads(body)), 1 + active)
+        for bad in ('?limit=abc', '?offset=abc', '?limit=1.5'):
+            st, _, _ = request('GET', '/api/jobs' + bad, cookie=COOKIE)
+            self.assertEqual(st, 400, bad)
+        if doc['total'] >= 2:
+            st, _, b0 = request('GET', '/api/jobs?limit=1&offset=0', cookie=COOKIE)
+            st2, _, b1 = request('GET', '/api/jobs?limit=1&offset=1', cookie=COOKIE)
+            self.assertEqual((st, st2), (200, 200))
+            l0, l1 = json.loads(b0), json.loads(b1)
+            self.assertEqual(len(l0), 1)
+            self.assertEqual(len(l1), 1)
+            self.assertNotEqual(l0[0]['id'], l1[0]['id'])
 
     def test_16_artist_lookup_case_insensitive(self):
         st, _, body = request('GET', '/api/catalog', cookie=COOKIE)

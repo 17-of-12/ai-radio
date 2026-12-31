@@ -23,7 +23,7 @@ Runs the unit, contract, cover-isolation, player and JS-validator suites; all mu
   2. The player harness (node webapp/radio/test-player-info.js), run from
      the repo root per AGENTS.md. It reads the exported playlist.js +
      radio-info.json read-only when both are present, else its built-in
-     fixtures.
+     fixtures; plus the pure JS radio-validate and queue-view suites.
 
 Any failure exits non-zero. The scratch dir and both subprocesses are
 cleaned up on every exit path.
@@ -191,7 +191,15 @@ def main():
         print(f'ai-radio tests: radio-validate suite {"PASSED" if ok2b else "FAILED"} '
               f'(exit {r2b.returncode})', flush=True)
 
-        if not (ok1 and ok1a and ok1b and ok1c and ok2 and ok2b):
+        # -- suite 2c: pure JS Queue view logic (ops view, search, merge)
+        r2c = subprocess.run([node, 'webapp/tests/test_queue_view.js'], cwd=REPO,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        sys.stdout.write(r2c.stdout)
+        ok2c = r2c.returncode == 0
+        print(f'ai-radio tests: queue-view suite {"PASSED" if ok2c else "FAILED"} '
+              f'(exit {r2c.returncode})', flush=True)
+
+        if not (ok1 and ok1a and ok1b and ok1c and ok2 and ok2b and ok2c):
             print('--- throwaway desk server output (diagnostics) ---', flush=True)
             try:
                 desk.terminate()

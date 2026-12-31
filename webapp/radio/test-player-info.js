@@ -1054,6 +1054,47 @@ function decoratedRows(rowsEl) {
     check('404 player still wires rows observer / no buttons', decoratedRows(env.rowsEl).length === 0);
   }
 
+  /* ---- H3. failed info refresh must not pin lastMissing (retry on next pass) ---- */
+  console.log('\nH3. failed info refresh retries on the next decorateRows');
+  {
+    /* First load succeeds with an EMPTY info map (so the row src is missing);
+       the refresh fetch then fails. Without the lastMissing reset in the
+       maybeRefreshInfo catch path, the next decorateRows pass with the same
+       missing sig would see sig === lastMissing and never retry (the 2026-12-30
+       code-audit finding), leaving affordances absent until page reload. */
+    const plH3 = [{ title: 'H3 Track', artist: 'X', src: './tracks/h3.mp3', duration: 5 }];
+    const env = freshEnv({ playlist: plH3, jsonInfo: { tracks: [] } });
+    let refreshCalls = 0;
+    const goodInfo = { tracks: [
+      { src: 'tracks/h3.mp3', job_id: 'jobh3', title: 'H3 Track', duration_sec: 5,
+        seed: 1, steps: 4, lyrics: 'h3 line',
+        artists: [{ name: 'X', role: 'a', style: 'H3 style', about: 'H3 about',
+                    links: { homepage: 'https://x.example/' }, members: [] }] },
+    ] };
+    /* The initial load fetch already went through the makeInfoFetch stub set
+       up in freshEnv; every fetch after this line uses the stateful stub: the
+       first (refresh) attempt fails, later ones succeed. */
+    global.fetch = async (url) => {
+      if (url !== './radio-info.json') throw new Error('unexpected fetch ' + url);
+      refreshCalls += 1;
+      if (refreshCalls === 1) throw new Error('offline');
+      return { ok: true, json: async () => goodInfo };
+    };
+    await sleep(30);
+    check('failed refresh leaves rows undecorated after exactly one refresh attempt',
+      decoratedRows(env.rowsEl).length === 0 && refreshCalls === 1,
+      'calls=' + refreshCalls);
+    /* A rows change with the SAME missing sig must retry. The appended row
+       has no playlist entry, so the missing set does not change. */
+    env.rowsEl.appendChild(makeRow('./assets/covers/x.png'));
+    const oH3 = env.obs();
+    oH3.cb([], oH3);
+    await sleep(40);
+    check('next decorateRows pass retries the failed refresh and decorates',
+      refreshCalls === 2 && decoratedRows(env.rowsEl).length === 1,
+      'calls=' + refreshCalls + ' rows=' + decoratedRows(env.rowsEl).length);
+  }
+
   /* ---- I. RADIO_DESK link ---- */
   console.log('\nI. RADIO_DESK "open in fusion desk" link');
   {

@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.1.2 — 2026-12-31
+
+### Added
+
+- **Queue split**: the Queue tab is now the operational lane by default —
+  **Active** (queued/rendering jobs, oldest first with queued pinned), **Recent failures**
+  (capped at 10) and **Recently finished** (last 5, with Library/Covers shortcuts) — plus a
+  search box and an **All history** view that lazily pages `/api/jobs` beyond the newest 200.
+  Finished music remains in Library; cover/mashup history remains in Covers. Job cards gain
+  `data-id`, the lightbox gains a job-details button, and `GET /api/jobs` accepts validated
+  `limit`/`offset` paging with active jobs always pinned into the first window.
+- **Delete queued renders**: queued music/cover jobs can be deleted from the Queue card
+  or the job modal before they start (`POST /api/jobs/delete` removes them from the worker
+  queue; a render already in progress still returns 400). The Fusion result card clears and
+  the Render button re-enables when that queued job was tracked there.
+- **Queue view logic module**: `webapp/static/queue-view.js` (`AIQueueView`) holds the pure
+  ops/search/merge rules, with a dependency-free Node suite wired into `run_all.py`.
+
+### Fixed
+
+- The Fusion **Render** button stays disabled (greyed) while a render is submitting,
+  queued or rendering, with an explanatory title/`aria-busy`; it re-enables when that job
+  finishes, fails or is deleted from the Queue, preventing accidental double-queues;
+  an identical active draft also keeps the button locked across reloads.
+
 ## 0.1.1 — 2026-12-30
 
 ### Added
