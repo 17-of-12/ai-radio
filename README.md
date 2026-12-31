@@ -4,7 +4,7 @@ We asked a local music model to leave room between rap lines for a banjo and an 
 to answer. To hear how that went, play **I Am The Engine** (track 4) on
 [17 of 12 Radio](https://17of12.tech/radio/).
 
-**Release 0.1.2** is the current tagged public snapshot — see [CHANGELOG.md](CHANGELOG.md) and [SECURITY.md](SECURITY.md).
+**Release 0.1.3** is the current tagged public snapshot — see [CHANGELOG.md](CHANGELOG.md) and [SECURITY.md](SECURITY.md).
 
 **ai-radio** is the web app we built to make songs like that on our own hardware. Pick two artists
 and choose who leads. The app uses their catalog entries to draft a description of how they might
@@ -144,6 +144,11 @@ default to empty. The default `LLM_MODEL` is `qwen4-35b-a3b`.
 | `RADIO_ALLOW_OPEN` | Unset | Refuses to bind a non-loopback address with no password unless this is set to `1`. |
 | `MAX_MUSIC_QUEUE` / `MAX_IMAGE_QUEUE` | `25` / `100` | Maximum active (queued + rendering) jobs per backend; extra submissions get HTTP 429. |
 | `MAX_CONCURRENT_REQUESTS` | `64` | Concurrent request handler cap (503 when saturated); request headers/body reads have 15 s deadlines. |
+| `MUSIC_BUSY_TIMEOUT_MS` | `30000` | Music worker — top-level `busy_timeout_ms` sent on `POST /v1/tasks/run` to shorten inference-lock waits (`0` omits the field). Clamped to 0–300000. |
+| `MUSIC_RECOVERY_CMD` | Unset | Music worker — optional restart command (argv, no shell) run when the backend answers a parsed `server_busy` 503; empty disables auto-restart. Must restart the backend synchronously (e.g. `systemctl restart <unit>`, not `--no-block`); see [BACKENDS.md](BACKENDS.md). |
+| `MUSIC_RECOVERY_COOLDOWN_S` | `600` | Music worker — minimum seconds between recovery attempts (reserved when an attempt starts, so a failed attempt counts too). Clamped to 0–86400. |
+| `MUSIC_RECOVERY_TIMEOUT_S` | `90` | Music worker — timeout for the recovery command itself; on timeout its whole process group is killed. Clamped to 1–3600. |
+| `MUSIC_RECOVERY_WAIT_S` | `120` | Music worker — how long to poll `GET {MUSIC_API}/health` for `status: ok` after the command succeeds. Clamped to 0–3600. |
 | `DATA_DIR` | `webapp/data` | Jobs, audio, covers and playlist order. |
 | `CATALOG_DIR` | Repository root | Parent directory of `fusion/` and `art/`. |
 | `ARCHIVE_DIR` | `~/.local/share/ai-radio/library` | Backup copies of tracks, kept even after you delete a job. |

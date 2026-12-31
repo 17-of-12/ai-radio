@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.1.3 — 2026-12-31
+
+### Added
+
+- **Music backend wedge detector and recovery**: the desk recognizes the music backend's
+  HTTP 503 `server_busy` responses for the audio.cpp single-slot lock, distinguishes the
+  "previous request has likely wedged" and lock-timeout templates, and optionally restarts
+  a dedicated backend via `MUSIC_RECOVERY_CMD` with a cooldown, health wait and one retry.
+  Recovery is triggered only by a parsed 503 response, never by render age, so legitimate
+  long renders are never interrupted. `MUSIC_BUSY_TIMEOUT_MS` shortens the desk's lock wait.
+  New integration suite `test_music_recovery.py` plus classifier/guard unit tests.
+
+### Added
+
+- **Player loading indicator**: while a track is loading on a slow connection the player
+  now shows a spinner and `Loading…` (or `Buffering…` when playback has already started)
+  next to the now-playing copy; it appears on play/waiting/stalled events and clears on
+  playing/canplay/pause/error. Works in standalone `/radio/`, the inline desk player,
+  embeds and the public `17of12.tech/radio` copy.
+
+### Changed
+
+- **Desk JavaScript split into modules** (maintainability, no behavior change):
+  `webapp/static/app.js` is now a 226-line orchestrator, with classic scripts
+  `desk-core.js`, `desk-catalog.js`, `desk-roster.js`, `desk-fusion.js`, `desk-queue.js`,
+  `desk-jobs.js`, and `desk-radio.js` loaded in dependency order. Long functions in
+  `app.js` and `player-info.js` were split into helpers; a new `test_desk_scripts.js`
+  suite verifies script load order, compilation and function-name uniqueness.
+
 ## 0.1.2 — 2026-12-31
 
 ### Added

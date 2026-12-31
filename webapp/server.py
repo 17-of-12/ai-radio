@@ -39,7 +39,9 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
+import signal
 import socket
 import sys
 import subprocess
@@ -57,16 +59,16 @@ import provision
 HERE = os.path.dirname(os.path.abspath(__file__))
 try:
     with open(os.path.join(os.path.dirname(HERE), 'VERSION')) as _vf:
-        APP_VERSION = _vf.read().strip() or '0.1.2'
+        APP_VERSION = _vf.read().strip() or '0.1.3'
 except OSError:
-    APP_VERSION = '0.1.2'
+    APP_VERSION = '0.1.3'
 REPO = os.environ.get('CATALOG_DIR', os.path.dirname(HERE))
 DATA = os.environ.get('DATA_DIR', os.path.join(HERE, 'data'))
 RADIO_DIR = os.environ.get('RADIO_DIR', os.path.join(HERE, 'radio'))
 RADIO_PUBLIC = os.environ.get('RADIO_PUBLIC', '1').strip().lower() not in ('', '0', 'false', 'no', 'off')
 # Backends are opt-in: an empty value means "not configured" and the affected
 # feature fails with a friendly message instead of dialling a hardcoded host.
-MUSIC_API = os.environ.get('MUSIC_API', '')
+MUSIC_API = os.environ.get('MUSIC_API', '').rstrip('/')
 IMAGE_API = os.environ.get('IMAGE_API', '')
 LLM_API = os.environ.get('LLM_API', '').rstrip('/')
 LLM_MODEL = os.environ.get('LLM_MODEL', 'qwen4-35b-a3b')
@@ -86,6 +88,41 @@ MAX_IMAGE_QUEUE = int(os.environ.get('MAX_IMAGE_QUEUE', '100'))
 MAX_CONCURRENT_REQUESTS = int(os.environ.get('MAX_CONCURRENT_REQUESTS', '64'))
 REQUEST_HEADER_TIMEOUT_S = int(os.environ.get('REQUEST_HEADER_TIMEOUT_S', '15'))
 BODY_READ_TIMEOUT_S = int(os.environ.get('BODY_READ_TIMEOUT_S', '15'))
+
+
+def _env_int(name, default, lo=None, hi=None):
+    """Parse an integer env knob; a malformed or empty value falls back to the
+    default rather than crashing the desk on a typo. When lo/hi are given the
+    value is clamped into [lo, hi], so a stray negative or huge setting cannot
+    wedge a worker (a negative sleep, an hour-long timeout, or an int() that
+    overflows on a multi-thousand-digit string)."""
+    raw = os.environ.get(name, '').strip()
+    try:
+        val = int(raw) if raw else default
+    except (ValueError, OverflowError):
+        val = default
+    if lo is not None and val < lo:
+        val = lo
+    if hi is not None and val > hi:
+        val = hi
+    return val
+
+
+# --- music backend wedge detection + optional auto-recovery -----------------
+# Recovery fires ONLY on a parsed HTTP 503 whose JSON error.type is
+# 'server_busy' (see classify_music_busy). It NEVER fires on render age or
+# the elapsed time of an in-flight request — a legitimate long render must
+# never cause a restart.
+MUSIC_RECOVERY_CMD = os.environ.get('MUSIC_RECOVERY_CMD', '').strip()
+MUSIC_RECOVERY_COOLDOWN_S = _env_int('MUSIC_RECOVERY_COOLDOWN_S', 600, lo=0, hi=86400)
+MUSIC_RECOVERY_TIMEOUT_S = _env_int('MUSIC_RECOVERY_TIMEOUT_S', 90, lo=1, hi=3600)
+MUSIC_RECOVERY_WAIT_S = _env_int('MUSIC_RECOVERY_WAIT_S', 120, lo=0, hi=3600)
+# Top-level busy_timeout_ms sent on POST /v1/tasks/run (audio.cpp accepts a
+# per-request override) to shorten lock waits when another client holds the
+# inference lock; only included in the body when > 0.
+MUSIC_BUSY_TIMEOUT_MS = _env_int('MUSIC_BUSY_TIMEOUT_MS', 30000, lo=0, hi=300000)
+MUSIC_RECOVERY_LOCK = threading.Lock()
+MUSIC_RECOVERY_LAST = 0.0
 
 
 def _resolve_password():
@@ -1668,6 +1705,310 @@ def radio_schedule_export(ids=()):
     threading.Thread(target=run, daemon=True).start()
 
 
+# ------------------------------------------------- music wedge detection -----
+# audio.cpp (audiocpp_server) is single-slot: while its model lock is held it
+# answers POST /v1/tasks/run with HTTP 503 and a JSON error of type
+# "server_busy". Since the music worker is one serial thread, such a 503 can
+# only mean the lock is held by an inference this process never started (an
+# orphan from a previous ai-radio run/restart or another client) — the backend
+# is wedged. /health still reports ok while wedged and there is no cancel API.
+
+# Captured groups are bounded on purpose: the model id excludes control
+# characters and single quotes and caps at 128 chars, the millisecond numbers
+# cap at 18 digits, so a hostile or malformed error body can neither smuggle a
+# control character into the log (log injection / terminal escapes) nor force
+# an unbounded capture or an int() overflow.
+_MUSIC_WEDGED_RE = re.compile(
+    r"^model '([^'\x00-\x1f\x7f-\x9f]{1,128})' is busy: current inference has run (\d{1,18}) ms "
+    r"\(busy_timeout_ms=(\d{1,18})\); the previous request has likely wedged "
+    r"and cannot be cancelled\Z")
+_MUSIC_LOCK_TIMEOUT_RE = re.compile(
+    r"^model '([^'\x00-\x1f\x7f-\x9f]{1,128})' is busy: timed out after (\d{1,18}) ms waiting for "
+    r"the inference lock\Z")
+
+
+def classify_music_busy(status, body):
+    """Pure classifier: recognise the two observed audio.cpp server_busy 503
+    templates and nothing else.
+
+    Returns a dict like
+      {'kind': 'wedged', 'message': msg, 'elapsed_ms': int, 'busy_timeout_ms': int}
+    or
+      {'kind': 'lock_timeout', 'message': msg, 'waited_ms': int}
+    for an exact template match, or None for a non-503 status, undecodable or
+    non-JSON body, a missing/foreign error payload, a message carrying a
+    control character, or any message that does not match one of the two
+    templates verbatim within the bounded capture groups. Never classifies
+    generic strings or other error types.
+    """
+    if status != 503:
+        return None
+    if isinstance(body, (bytes, bytearray)):
+        body = bytes(body).decode('utf-8', 'replace')
+    try:
+        payload = json.loads(body)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    err = payload.get('error')
+    if not isinstance(err, dict) or err.get('type') != 'server_busy':
+        return None
+    msg = err.get('message')
+    if not isinstance(msg, str):
+        return None
+    # Belt and braces: the templates are fixed text and the capture groups
+    # already exclude control characters, so a match can never carry one —
+    # but reject any non-printable character (C0, DEL, C1 and unicode
+    # controls/categories) anywhere up front so a classified message is
+    # always safe to log verbatim.
+    if not msg.isprintable():
+        return None
+    m = _MUSIC_WEDGED_RE.match(msg)
+    if m:
+        try:
+            elapsed_ms = int(m.group(2))
+            busy_timeout_ms = int(m.group(3))
+        except (ValueError, OverflowError):
+            return None
+        return {'kind': 'wedged', 'message': msg,
+                'elapsed_ms': elapsed_ms, 'busy_timeout_ms': busy_timeout_ms}
+    m = _MUSIC_LOCK_TIMEOUT_RE.match(msg)
+    if m:
+        try:
+            waited_ms = int(m.group(2))
+        except (ValueError, OverflowError):
+            return None
+        return {'kind': 'lock_timeout', 'message': msg, 'waited_ms': waited_ms}
+    return None
+
+
+def _safe_cmd_label(argv0):
+    """Bounded, printable, control-char-free label for a recovery command.
+    Only argv[0]'s basename is ever logged — the full command line can carry
+    credentials (tokens in a URL, key paths) and must not reach the log."""
+    name = os.path.basename(argv0)
+    name = ''.join(ch for ch in name if ch.isprintable())[:64].strip()
+    return name or 'recovery-command'
+
+
+def recover_music_backend(reason):
+    """Best-effort restart of the wedged music backend. `reason` is the dict
+    from classify_music_busy (or any object with a string form).
+
+    Runs MUSIC_RECOVERY_CMD (shlex.split, no shell) when configured, waits for
+    GET {MUSIC_API}/health to report status 'ok' again within
+    MUSIC_RECOVERY_WAIT_S, and returns True only when the backend is healthy.
+    The cooldown (MUSIC_RECOVERY_COOLDOWN_S) and the one-at-a-time reservation
+    under MUSIC_RECOVERY_LOCK stop concurrent/repeated busy responses from
+    stacking restarts; the slot is reserved when the attempt STARTS, so a
+    failed attempt counts against the cooldown too — a restart that keeps
+    failing cannot hammer the backend.
+
+    The command must be a synchronous restart: it exits only after the backend
+    process has been restarted (e.g. `systemctl restart <unit>`, NOT
+    `systemctl --no-block restart <unit>` or a script that backgrounds the
+    restart). It runs in its own session (start_new_session) with stdout and
+    stderr discarded — its output is never captured or logged, only the
+    argv[0] basename and the exit code are — and on timeout the whole process
+    group is killed (os.killpg) so no grandchild of the restart survives the
+    attempt to keep racing the next one.
+
+    Never raises: any failure returns False so the caller falls through to the
+    normal job-failure path.
+    """
+    kind = reason.get('kind') if isinstance(reason, dict) else 'unknown'
+    detail = reason.get('message', reason) if isinstance(reason, dict) else reason
+    if not MUSIC_RECOVERY_CMD:
+        print(f'[music] backend busy ({kind}) but MUSIC_RECOVERY_CMD not configured — '
+              f'failing the job: {detail}', flush=True)
+        return False
+    global MUSIC_RECOVERY_LAST
+    now = time.time()
+    with MUSIC_RECOVERY_LOCK:
+        if now - MUSIC_RECOVERY_LAST < MUSIC_RECOVERY_COOLDOWN_S:
+            print(f'[music] recovery suppressed by cooldown '
+                  f'({MUSIC_RECOVERY_COOLDOWN_S}s since last attempt, kind={kind})', flush=True)
+            return False
+        # reserve the slot before running anything: a second busy response
+        # racing us must not start (or stomp) a second recovery
+        MUSIC_RECOVERY_LAST = now
+    try:
+        argv = shlex.split(MUSIC_RECOVERY_CMD)
+    except ValueError:
+        print('[music] MUSIC_RECOVERY_CMD is not parseable as argv — running nothing',
+              flush=True)
+        return False
+    if not argv:
+        print('[music] MUSIC_RECOVERY_CMD has no command word — running nothing', flush=True)
+        return False
+    label = _safe_cmd_label(argv[0])
+    print(f'[music] backend wedged ({kind}) — running recovery command {label}', flush=True)
+    try:
+        proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception as e:
+        # never interpolate the command or the exception text into the log
+        print(f'[music] recovery command {label} failed to start ({type(e).__name__})',
+              flush=True)
+        return False
+    try:
+        rc = proc.wait(timeout=MUSIC_RECOVERY_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        # start_new_session made the command its own process-group leader:
+        # kill the whole group so grandchildren cannot survive the timeout
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            pass
+        print(f'[music] recovery command {label} timed out after '
+              f'{MUSIC_RECOVERY_TIMEOUT_S}s — process group killed', flush=True)
+        return False
+    except Exception as e:
+        print(f'[music] recovery command {label} failed ({type(e).__name__})', flush=True)
+        return False
+    print(f'[music] recovery command {label} finished rc={rc}', flush=True)
+    if rc != 0:
+        return False
+    deadline = time.time() + MUSIC_RECOVERY_WAIT_S
+    while time.time() < deadline:
+        try:
+            status, data = http_json('GET', MUSIC_API + '/health', timeout=5)
+            if status == 200 and json.loads(data).get('status') == 'ok':
+                print('[music] backend healthy after recovery — retrying the job once', flush=True)
+                return True
+        except Exception:
+            pass
+        time.sleep(2.5)
+    print(f'[music] backend still unhealthy after {MUSIC_RECOVERY_WAIT_S}s — giving up', flush=True)
+    return False
+
+
+class MusicRenderWatchdog:
+    """Abort a hung music render when the backend host genuinely disappears.
+
+    One instance per render attempt. The music POST blocks in http_json for up
+    to the socket timeout; if the backend host vanishes mid-render (no route /
+    ARP incomplete) nothing else will ever return, so the watchdog TCP-polls
+    the host and shuts the live connection down after ABORT_AFTER consecutive
+    failed polls, recording the verdict in offline['hit'] so the worker can
+    attribute the failure.
+
+    Recovery coordination: `recovering` is the shared threading.Event the
+    worker hands to music_post_task. recover_music_backend restarts the
+    backend, and during that window the port may legitimately be down far
+    longer than the poll budget (restart command + health wait) — with
+    `recovering` set the watchdog stands down (resetting its failure count)
+    instead of killing the render and exiting, so it is still alive for the
+    single retry. music_post_task clears any stale offline verdict before the
+    retry; outside recovery the behaviour is the original one: two failed
+    polls abort the connection and the watchdog thread ends.
+    """
+
+    POLL_INTERVAL_S = 20     # seconds between host polls
+    POLL_TIMEOUT_S = 4       # per-poll TCP connect timeout
+    ABORT_AFTER = 2          # consecutive failed polls before aborting
+
+    def __init__(self, api, conn_box, offline, stop, recovering):
+        self.api = api
+        self.conn_box = conn_box
+        self.offline = offline
+        self.stop = stop
+        self.recovering = recovering
+        # per-instance copies so tests can tighten the cadence without
+        # touching the class defaults
+        self.interval_s = self.POLL_INTERVAL_S
+        self.poll_timeout_s = self.POLL_TIMEOUT_S
+        self.abort_after = self.ABORT_AFTER
+        self.fails = 0
+        self.aborted = False
+
+    def tick(self):
+        """One poll. Returns True when the watchdog concluded the host is gone
+        and aborted the live connection (the run loop then exits)."""
+        if self.recovering.is_set():
+            self.fails = 0     # a restart window is not an outage
+            return False
+        if host_reachable(self.api, self.poll_timeout_s):
+            self.fails = 0
+            return False
+        self.fails += 1
+        if self.fails < self.abort_after:
+            return False
+        self.aborted = True
+        self.offline['hit'] = True
+        c = self.conn_box.get('conn')
+        try:
+            c.sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        return True
+
+    def run(self):
+        while not self.stop.wait(self.interval_s):
+            if self.tick():
+                return
+
+
+def music_post_task(body, conn_box, recovering=None, offline=None):
+    """POST {MUSIC_API}/v1/tasks/run with the single classified-busy recovery
+    path. Returns (status, data).
+
+    A non-503, or a 503 that is not a parsed audio.cpp server_busy response
+    (see classify_music_busy), is returned untouched — recovery fires on
+    nothing else. Only after a classified 503 may recover_music_backend run,
+    and even then the identical POST is retried at most once: a second busy
+    is returned as-is so the caller fails the job through its normal path.
+    There is no retry loop. conn_box carries the live connection so the
+    worker's watchdog can abort a hung render; the already-closed connection
+    from the first attempt is dropped before recovery/retry so the watchdog
+    never touches a dead socket across the recovery window.
+
+    `recovering` (optional threading.Event, shared with the worker's watchdog)
+    is set for the duration of recover_music_backend and cleared in a finally:
+    the watchdog stands down while it is set instead of misreading the restart
+    window — port down for the restart plus the health wait — as an outage.
+    `offline` (optional dict with a 'hit' flag) has any stale verdict cleared
+    before the retry, so a render that recovers is never mislabeled as having
+    gone offline. Both default to None: standalone calls (tests) keep the
+    plain one-shot behavior.
+    """
+    def _post():
+        return http_json('POST', MUSIC_API + '/v1/tasks/run', body, timeout=3600,
+                         conn_hook=lambda c: conn_box.__setitem__('conn', c))
+
+    status, data = _post()
+    if status == 503:
+        busy = classify_music_busy(status, data)
+        if busy:
+            print(f"[music] HTTP 503 server_busy ({busy['kind']}): {busy['message']}",
+                  flush=True)
+            conn_box.pop('conn', None)
+            if recovering is not None:
+                recovering.set()
+            try:
+                recovered = recover_music_backend(busy)
+            finally:
+                if recovering is not None:
+                    recovering.clear()
+            if recovered:
+                if offline is not None:
+                    # recovery succeeded: a verdict recorded during the
+                    # restart window must not label the retry's outcome
+                    offline['hit'] = False
+                # retry the identical POST exactly once; a second busy
+                # falls through to the normal failure path
+                status, data = _post()
+    return status, data
+
+
 # --------------------------------------------------------------- workers -----
 
 def music_worker():
@@ -1698,24 +2039,10 @@ def music_worker():
         offline = {'hit': False}
         conn_box = {}
         stop_wd = threading.Event()
-
-        def watchdog():
-            # the backend request blocks in http_json for up to an hour; if the
-            # backend host vanishes mid-render (no route / ARP incomplete) abort it
-            fails = 0
-            while not stop_wd.wait(20):
-                if host_reachable(MUSIC_API, 4):
-                    fails = 0
-                    continue
-                fails += 1
-                if fails >= 2:
-                    offline['hit'] = True
-                    c = conn_box.get('conn')
-                    try:
-                        c.sock.shutdown(socket.SHUT_RDWR)
-                    except Exception:
-                        pass
-                    return
+        # shared with music_post_task: set while recover_music_backend restarts
+        # the backend so the watchdog stands down instead of reading the
+        # restart window (port down) as an outage
+        recovering = threading.Event()
 
         try:
             if not MUSIC_API:
@@ -1728,9 +2055,15 @@ def music_worker():
                 options['lyrics'] = job['lyrics']
             body = {'model': 'ace-music-flash',
                     'request': {'text': job['caption'], 'options': options}}
-            threading.Thread(target=watchdog, daemon=True).start()
-            status, data = http_json('POST', MUSIC_API + '/v1/tasks/run', body, timeout=3600,
-                                     conn_hook=lambda c: conn_box.__setitem__('conn', c))
+            if MUSIC_BUSY_TIMEOUT_MS > 0:
+                # audio.cpp accepts a top-level busy_timeout_ms override; a
+                # short value keeps us from queueing behind another client's
+                # lock for the full default window
+                body['busy_timeout_ms'] = MUSIC_BUSY_TIMEOUT_MS
+            wd = MusicRenderWatchdog(MUSIC_API, conn_box, offline, stop_wd, recovering)
+            threading.Thread(target=wd.run, daemon=True).start()
+            status, data = music_post_task(body, conn_box, recovering=recovering,
+                                           offline=offline)
             if status != 200:
                 raise RuntimeError(f'HTTP {status}: {data[:300].decode("utf-8", "replace")}')
             resp = json.loads(data)
@@ -2392,7 +2725,10 @@ class Handler(BaseHTTPRequestHandler):
         # The login surface must be reachable unauthenticated, or first-time
         # visitors get a 401 JSON instead of the login page (fixed 2026-12-19).
         if p in ('/', '/index.html', '/app.js', '/style.css', '/radio-inline.css',
-                 '/bootstrap.js', '/radio-validate.js', '/queue-view.js'):
+                 '/bootstrap.js', '/radio-validate.js', '/queue-view.js',
+                 '/desk-core.js', '/desk-radio.js', '/desk-catalog.js',
+                 '/desk-roster.js', '/desk-fusion.js', '/desk-queue.js',
+                 '/desk-jobs.js'):
             name = 'index.html' if p == '/' else p[1:]
             full = os.path.join(HERE, 'static', name)
             if os.path.isfile(full):
@@ -2401,6 +2737,13 @@ class Handler(BaseHTTPRequestHandler):
                          'bootstrap.js': 'application/javascript',
                          'radio-validate.js': 'application/javascript',
                          'queue-view.js': 'application/javascript',
+                         'desk-core.js': 'application/javascript',
+                         'desk-radio.js': 'application/javascript',
+                         'desk-catalog.js': 'application/javascript',
+                         'desk-roster.js': 'application/javascript',
+                         'desk-fusion.js': 'application/javascript',
+                         'desk-queue.js': 'application/javascript',
+                         'desk-jobs.js': 'application/javascript',
                          'style.css': 'text/css',
                          'radio-inline.css': 'text/css; charset=utf-8'}[name]
                 return self._file(full, ctype, cache='no-cache')

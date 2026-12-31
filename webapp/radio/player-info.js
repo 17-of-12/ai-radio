@@ -444,31 +444,22 @@
     dlg.showModal();
   }
 
-  function decorateRow(row, entry, info) {
-    var track = row.querySelector ? row.querySelector('.track') : null;
-    var manage = manageMode();
+  function makeRowDragHandle() {
+    /* span role=button: Safari historically refuses to start a drag
+       from a <button draggable>, while keyboard focus/activation still
+       works through tabindex + role. */
+    var drag = document.createElement('span');
+    drag.className = 'drag-btn';
+    drag.setAttribute('role', 'button');
+    drag.setAttribute('tabindex', '0');
+    drag.setAttribute('draggable', 'true');
+    drag.setAttribute('aria-label', 'Drag to reorder');
+    drag.setAttribute('title', 'Drag to reorder (or focus and press ↑ ↓)');
+    drag.innerHTML = SVG_GRIP;
+    return drag;
+  }
 
-    var drag = null;
-    if (manage && info && info.job_id) {
-      /* the reorder reads the ids back off the DOM rows, so each row carries
-         its own job id; a row without one is skipped from the id list */
-      if (row.dataset) {
-        row.dataset.jobId = String(info.job_id);
-        if (entry.src) row.dataset.src = String(entry.src);
-      }
-      /* span role=button: Safari historically refuses to start a drag
-         from a <button draggable>, while keyboard focus/activation still
-         works through tabindex + role. */
-      drag = document.createElement('span');
-      drag.className = 'drag-btn';
-      drag.setAttribute('role', 'button');
-      drag.setAttribute('tabindex', '0');
-      drag.setAttribute('draggable', 'true');
-      drag.setAttribute('aria-label', 'Drag to reorder');
-      drag.setAttribute('title', 'Drag to reorder (or focus and press ↑ ↓)');
-      drag.innerHTML = SVG_GRIP;
-    }
-
+  function makeRowInfoButton(entry, info) {
     var infoBtn = document.createElement('button');
     infoBtn.className = 'info-btn';
     infoBtn.setAttribute('type', 'button');
@@ -479,51 +470,56 @@
       if (e && e.stopPropagation) e.stopPropagation();
       openDialog(entry, info);
     });
+    return infoBtn;
+  }
 
+  function makeRowDownloadLink(entry) {
     var dlHrefRow = safeSrc(entry.src);
-    var dl = null;
-    if (dlHrefRow) {
-      dl = document.createElement('a');
-      dl.className = 'dl-btn';
-      dl.setAttribute('href', dlHrefRow);
-      dl.setAttribute('download', dlName(entry));
-      dl.setAttribute('aria-label', 'Download MP3');
-      dl.setAttribute('title', 'Download MP3');
-      dl.innerHTML = SVG_DL;
-      dl.addEventListener('click', function (e) {
-        if (e && e.stopPropagation) e.stopPropagation();
-      });
-    }
+    if (!dlHrefRow) return null;
+    var dl = document.createElement('a');
+    dl.className = 'dl-btn';
+    dl.setAttribute('href', dlHrefRow);
+    dl.setAttribute('download', dlName(entry));
+    dl.setAttribute('aria-label', 'Download MP3');
+    dl.setAttribute('title', 'Download MP3');
+    dl.innerHTML = SVG_DL;
+    dl.addEventListener('click', function (e) {
+      if (e && e.stopPropagation) e.stopPropagation();
+    });
+    return dl;
+  }
 
-    var moveCtl = null;
-    if (manage && info && info.job_id) {
-      moveCtl = document.createElement('span');
-      moveCtl.className = 'move-ctl';
-      ['up', 'down'].forEach(function (dir) {
-        var mb = document.createElement('button');
-        mb.className = 'move-btn move-' + dir;
-        mb.setAttribute('type', 'button');
-        mb.setAttribute('tabindex', '0');
-        mb.setAttribute('aria-label', 'Move track ' + dir);
-        mb.setAttribute('title', 'Move track ' + dir);
-        mb.textContent = dir === 'up' ? '\u2191' : '\u2193';
-        moveCtl.appendChild(mb);
-      });
-    }
-    var rm = null;
-    if (manage && info && info.job_id) {
-      rm = document.createElement('button');
-      rm.className = 'rm-btn';
-      rm.setAttribute('type', 'button');
-      rm.setAttribute('aria-label', 'Remove from player');
-      rm.setAttribute('title', 'Remove from player');
-      rm.innerHTML = SVG_X;
-      rm.addEventListener('click', function (e) {
-        if (e && e.stopPropagation) e.stopPropagation();
-        post({ type: 'airadio:removeTrack', id: info.job_id });
-      });
-    }
+  function makeRowMoveControl() {
+    var moveCtl = document.createElement('span');
+    moveCtl.className = 'move-ctl';
+    ['up', 'down'].forEach(function (dir) {
+      var mb = document.createElement('button');
+      mb.className = 'move-btn move-' + dir;
+      mb.setAttribute('type', 'button');
+      mb.setAttribute('tabindex', '0');
+      mb.setAttribute('aria-label', 'Move track ' + dir);
+      mb.setAttribute('title', 'Move track ' + dir);
+      mb.textContent = dir === 'up' ? '\u2191' : '\u2193';
+      moveCtl.appendChild(mb);
+    });
+    return moveCtl;
+  }
 
+  function makeRowRemoveButton(info) {
+    var rm = document.createElement('button');
+    rm.className = 'rm-btn';
+    rm.setAttribute('type', 'button');
+    rm.setAttribute('aria-label', 'Remove from player');
+    rm.setAttribute('title', 'Remove from player');
+    rm.innerHTML = SVG_X;
+    rm.addEventListener('click', function (e) {
+      if (e && e.stopPropagation) e.stopPropagation();
+      post({ type: 'airadio:removeTrack', id: info.job_id });
+    });
+    return rm;
+  }
+
+  function insertRowControls(row, track, drag, infoBtn, dl, rm, moveCtl) {
     if (track && row.insertBefore) {
       /* after button.track, never before it (bundle reads row.firstElementChild);
          final button order: .track, grip, info, dl, remove */
@@ -541,6 +537,27 @@
       if (rm) row.appendChild(rm);
       if (moveCtl) row.appendChild(moveCtl);
     }
+  }
+
+  function decorateRow(row, entry, info) {
+    var track = row.querySelector ? row.querySelector('.track') : null;
+    var manage = manageMode();
+    var hasJob = !!(manage && info && info.job_id);
+    var drag = null;
+    if (hasJob) {
+      /* the reorder reads the ids back off the DOM rows, so each row carries
+         its own job id; a row without one is skipped from the id list */
+      if (row.dataset) {
+        row.dataset.jobId = String(info.job_id);
+        if (entry.src) row.dataset.src = String(entry.src);
+      }
+      drag = makeRowDragHandle();
+    }
+    var infoBtn = makeRowInfoButton(entry, info);
+    var dl = makeRowDownloadLink(entry);
+    var moveCtl = hasJob ? makeRowMoveControl() : null;
+    var rm = hasJob ? makeRowRemoveButton(info) : null;
+    insertRowControls(row, track, drag, infoBtn, dl, rm, moveCtl);
   }
 
   /* ---- "Influences & lyrics" in the now-playing bar ----
@@ -612,6 +629,94 @@
       audioEl.addEventListener('loadstart', syncInfluences);
       audioEl.addEventListener('play', syncInfluences);
     }
+  }
+
+  /* ---- loading/buffering indicator in the now-playing bar ----
+     On a slow connection there is otherwise no feedback while the first
+     bytes of a track arrive. This adds a spinner + text pill inside
+     .current .copy — built here, never in the HTML, so the same companion
+     file serves the standalone page, the inline desk (#radio-root), framed
+     embeds (which may have no .current at all) and the public copy. The
+     vendored bundle only rewrites #song/#byline text and replaceChildren()
+     #rows, so an element appended to .copy survives every re-render.
+     Visibility is driven purely by #audio events: a legitimately paused or
+     merely selected track never shows it. "Loading\u2026" covers the first
+     load, "Buffering\u2026" once the track has started (currentTime > 0 or
+     it already reached 'playing'). */
+  var loadEl = null;        /* the indicator element (null when .copy is absent) */
+  var loadTxt = null;       /* its text holder */
+  var loadWired = false;
+  var loadStarted = false;  /* the current src reached 'playing' at least once */
+  var loadSrc = '';         /* last src seen on loadstart, for the source-change reset */
+
+  function ensureLoadingEl() {
+    if (loadEl) return loadEl;
+    var curEl = document.querySelector ? document.querySelector('.current') : null;
+    var copy = curEl && curEl.querySelector ? curEl.querySelector('.copy') : null;
+    if (!copy || !copy.appendChild) return null;
+    loadEl = document.createElement('span');
+    loadEl.className = 'radio-loading';
+    loadEl.setAttribute('role', 'status');
+    loadEl.setAttribute('aria-live', 'polite');
+    loadEl.hidden = true;
+    var spin = document.createElement('span');
+    spin.className = 'radio-loading-spin';
+    spin.setAttribute('aria-hidden', 'true');
+    loadTxt = document.createElement('span');
+    loadTxt.className = 'radio-loading-text';
+    loadEl.appendChild(spin);
+    loadEl.appendChild(loadTxt);
+    copy.appendChild(loadEl);
+    return loadEl;
+  }
+
+  function showLoading() {
+    var el0 = ensureLoadingEl();
+    if (!el0 || !loadTxt) return;
+    var audioEl = document.querySelector ? document.querySelector('#audio') : null;
+    var ct = (audioEl && typeof audioEl.currentTime === 'number') ? audioEl.currentTime : 0;
+    loadTxt.textContent = (loadStarted || ct > 0) ? 'Buffering\u2026' : 'Loading\u2026';
+    el0.hidden = false;
+  }
+
+  function hideLoading() {
+    var el0 = ensureLoadingEl();
+    if (el0) el0.hidden = true;
+  }
+
+  function wireLoading() {
+    /* create the hidden indicator up front (no-op without .current/.copy);
+       plain listeners on #audio — no interference with the bundle's own */
+    ensureLoadingEl();
+    if (loadWired) return;
+    var audioEl = document.querySelector ? document.querySelector('#audio') : null;
+    if (!audioEl || !audioEl.addEventListener) return;
+    loadWired = true;
+    var HAVE_FUTURE_DATA = 3;
+    audioEl.addEventListener('loadstart', function () {
+      var s = '';
+      try {
+        s = String((audioEl.getAttribute && audioEl.getAttribute('src')) || audioEl.currentSrc || '');
+      } catch (e) { s = ''; }
+      /* a new source resets the "already started" flag: a fresh track is a
+         Loading\u2026 even if the previous one was Buffering\u2026 */
+      if (s && s !== loadSrc) { loadSrc = s; loadStarted = false; }
+      if (!audioEl.paused) showLoading();
+    });
+    /* a slow play(): the play event lands before the first bytes arrive */
+    audioEl.addEventListener('play', function () {
+      if (audioEl.readyState < HAVE_FUTURE_DATA) showLoading();
+    });
+    audioEl.addEventListener('waiting', function () { if (!audioEl.paused) showLoading(); });
+    audioEl.addEventListener('stalled', function () { if (!audioEl.paused) showLoading(); });
+    audioEl.addEventListener('playing', function () { loadStarted = true; hideLoading(); });
+    audioEl.addEventListener('canplay', hideLoading);
+    audioEl.addEventListener('canplaythrough', hideLoading);
+    audioEl.addEventListener('pause', hideLoading);
+    audioEl.addEventListener('ended', hideLoading);
+    audioEl.addEventListener('error', hideLoading);
+    audioEl.addEventListener('abort', hideLoading);
+    audioEl.addEventListener('emptied', function () { loadStarted = false; hideLoading(); });
   }
 
   function decorateRows() {
@@ -1157,6 +1262,83 @@
     }
     return norm(raw);
   }
+  function playbackMuted(muteBtn) {
+    if (!muteBtn) return false;
+    var l = (muteBtn.getAttribute('aria-label') || muteBtn.getAttribute('title') || '').toLowerCase();
+    return l.indexOf('unmute') === 0;
+  }
+
+  function applySavedVolume(volInput, saved, persist) {
+    if (!volInput) return;
+    if (typeof saved.volume === 'number' && saved.volume >= 0 && saved.volume <= 1) {
+      volInput.value = String(saved.volume);
+      try {
+        if (typeof volInput.oninput === 'function') volInput.oninput({ target: volInput });
+        else if (volInput.dispatchEvent) volInput.dispatchEvent(new Event('input'));
+      } catch (e) { /* ignore */ }
+    }
+    volInput.addEventListener('input', persist);
+  }
+
+  function applySavedMute(muteBtn, saved, persist) {
+    if (!muteBtn) return;
+    // Apply mute after volume, but never click when a saved volume of 0 is
+    // already muted: the bundle's mute handler treats volume 0 as "unmute to
+    // 0.75", which would destroy a saved {volume: 0, muted: true} state.
+    if (saved.muted && saved.volume !== 0) {
+      try { muteBtn.click(); } catch (e) { /* ignore */ }
+    }
+    muteBtn.addEventListener('click', function () { setTimeout(persist, 0); });
+  }
+
+  function restoreLastSelectedTrack(lastSrc) {
+    if (!lastSrc || !window.FUSION_PLAYER || typeof window.FUSION_PLAYER.select !== 'function') return;
+    var list = window.FUSION_PLAYLIST || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && srcKey(list[i].src) === lastSrc) {
+        try { window.FUSION_PLAYER.select(i); } catch (e) { /* ignore */ }
+        break;
+      }
+    }
+  }
+
+  function wireAudioPositionMemory(audioEl, positions, mem, persist) {
+    audioEl.addEventListener('loadstart', function () {
+      var src = srcKey(audioEl.getAttribute('src') || '');
+      if (!src) return;
+      mem.lastSrc = src;
+      mem.restorePos = (skipRestoreSrcKey && src === skipRestoreSrcKey)
+        ? null : ((typeof positions[src] === 'number') ? positions[src] : null);
+      persist();
+    });
+    audioEl.addEventListener('loadedmetadata', function () {
+      if (skipRestoreSrcKey && srcKey(audioEl.getAttribute('src') || '') === skipRestoreSrcKey) {
+        mem.restorePos = null;
+        skipRestoreSrcKey = '';
+      }
+      if (mem.restorePos == null || mem.restorePos < 1) { mem.restorePos = null; return; }
+      try {
+        if (isFinite(audioEl.duration) && audioEl.duration > 0 &&
+            mem.restorePos < audioEl.duration - 1 && audioEl.currentTime < 1) {
+          audioEl.currentTime = mem.restorePos;
+        }
+      } catch (e) { /* not seekable */ }
+      mem.restorePos = null;
+    });
+    audioEl.addEventListener('timeupdate', function () {
+      var now = Date.now();
+      if (now - mem.saveAt < 1000) return;
+      var t = Number(audioEl.currentTime);
+      var src = srcKey(audioEl.getAttribute('src') || '');
+      if (!src || !isFinite(t) || t <= 0) return;
+      mem.saveAt = now;
+      positions[src] = Math.round(t * 10) / 10;
+      var keys = Object.keys(positions);
+      while (keys.length > 40) { try { delete positions[keys.shift()]; } catch (e) { break; } }
+      persist();
+    });
+  }
+
   function wirePlaybackMemory() {
     if (playMemWired) return;
     playMemWired = true;
@@ -1166,90 +1348,28 @@
     var muteBtn = document.querySelector ? document.querySelector('#mute') : null;
     var saved = readRadioState();
     var positions = (saved.positions && typeof saved.positions === 'object') ? saved.positions : {};
-    var lastSrc = typeof saved.lastSrc === 'string' ? saved.lastSrc : '';
-    var saveAt = 0;
-    var restorePos = null;
-    function mutedNow() {
-      if (!muteBtn) return false;
-      var l = (muteBtn.getAttribute('aria-label') || muteBtn.getAttribute('title') || '').toLowerCase();
-      return l.indexOf('unmute') === 0;
-    }
+    var mem = {
+      lastSrc: typeof saved.lastSrc === 'string' ? saved.lastSrc : '',
+      restorePos: null,
+      saveAt: 0
+    };
     function persist() {
       var vol = volInput ? Number(volInput.value) : 0.75;
       writeRadioState({
         volume: (typeof vol === 'number' && isFinite(vol)) ? vol : 0.75,
-        muted: mutedNow(), lastSrc: lastSrc, positions: positions,
+        muted: playbackMuted(muteBtn), lastSrc: mem.lastSrc, positions: positions,
       });
     }
-    if (volInput) {
-      if (typeof saved.volume === 'number' && saved.volume >= 0 && saved.volume <= 1) {
-        volInput.value = String(saved.volume);
-        try {
-          if (typeof volInput.oninput === 'function') volInput.oninput({ target: volInput });
-          else if (volInput.dispatchEvent) volInput.dispatchEvent(new Event('input'));
-        } catch (e) { /* ignore */ }
-      }
-      volInput.addEventListener('input', persist);
-    }
-    if (muteBtn) {
-      // Apply mute after volume, but never click when a saved volume of 0 is
-      // already muted: the bundle's mute handler treats volume 0 as "unmute to
-      // 0.75", which would destroy a saved {volume: 0, muted: true} state.
-      if (saved.muted && saved.volume !== 0) {
-        try { muteBtn.click(); } catch (e) { /* ignore */ }
-      }
-      muteBtn.addEventListener('click', function () { setTimeout(persist, 0); });
-    }
-    if (lastSrc && window.FUSION_PLAYER && typeof window.FUSION_PLAYER.select === 'function') {
-      var list = window.FUSION_PLAYLIST || [];
-      for (var i = 0; i < list.length; i++) {
-        if (list[i] && srcKey(list[i].src) === lastSrc) {
-          try { window.FUSION_PLAYER.select(i); } catch (e) { /* ignore */ }
-          break;
-        }
-      }
-    }
-    if (audioEl && audioEl.addEventListener) {
-      audioEl.addEventListener('loadstart', function () {
-        var src = srcKey(audioEl.getAttribute('src') || '');
-        if (!src) return;
-        lastSrc = src;
-        restorePos = (skipRestoreSrcKey && src === skipRestoreSrcKey)
-          ? null : ((typeof positions[src] === 'number') ? positions[src] : null);
-        persist();
-      });
-      audioEl.addEventListener('loadedmetadata', function () {
-        if (skipRestoreSrcKey && srcKey(audioEl.getAttribute('src') || '') === skipRestoreSrcKey) {
-          restorePos = null;
-          skipRestoreSrcKey = '';
-        }
-        if (restorePos == null || restorePos < 1) { restorePos = null; return; }
-        try {
-          if (isFinite(audioEl.duration) && audioEl.duration > 0 &&
-              restorePos < audioEl.duration - 1 && audioEl.currentTime < 1) {
-            audioEl.currentTime = restorePos;
-          }
-        } catch (e) { /* not seekable */ }
-        restorePos = null;
-      });
-      audioEl.addEventListener('timeupdate', function () {
-        var now = Date.now();
-        if (now - saveAt < 1000) return;
-        var t = Number(audioEl.currentTime);
-        var src = srcKey(audioEl.getAttribute('src') || '');
-        if (!src || !isFinite(t) || t <= 0) return;
-        saveAt = now;
-        positions[src] = Math.round(t * 10) / 10;
-        var keys = Object.keys(positions);
-        while (keys.length > 40) { try { delete positions[keys.shift()]; } catch (e) { break; } }
-        persist();
-      });
-    }
+    if (volInput) applySavedVolume(volInput, saved, persist);
+    if (muteBtn) applySavedMute(muteBtn, saved, persist);
+    if (mem.lastSrc) restoreLastSelectedTrack(mem.lastSrc);
+    if (audioEl && audioEl.addEventListener) wireAudioPositionMemory(audioEl, positions, mem, persist);
   }
 
   function init(skipDecorate) {
     wirePlaybackMemory();
     wireInfluences();
+    wireLoading();
     if (!skipDecorate) decorateRows();
     wireReorder();
     if (manageMode()) restoreRowsScroll();

@@ -595,5 +595,339 @@ class ServerHardeningTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class MusicBusyClassifierTests(unittest.TestCase):
+    """classify_music_busy is a pure function: exact 503 server_busy templates
+    classify, everything else returns None. No network involved."""
+
+    @classmethod
+    def setUpClass(cls):
+        # keep the in-process server import from touching the real DATA_DIR /
+        # ARCHIVE_DIR defaults (module import creates them)
+        tmp = tempfile.mkdtemp(prefix='airadio-classify-')
+        cls._tmp = tmp
+        os.environ.setdefault('DATA_DIR', os.path.join(tmp, 'data'))
+        os.environ.setdefault('RADIO_DIR', os.path.join(tmp, 'radio'))
+        os.environ.setdefault('ARCHIVE_DIR', os.path.join(tmp, 'archive'))
+        import server
+        cls.server = server
+
+    @classmethod
+    def tearDownClass(cls):
+        import shutil
+        shutil.rmtree(getattr(cls, '_tmp', ''), ignore_errors=True)
+
+    def _busy_body(self, msg, typ='server_busy'):
+        return json.dumps({'error': {'type': typ, 'message': msg}}).encode()
+
+    def test_wedged_template_exact_observed_string(self):
+        msg = ("model 'ace-music-flash' is busy: current inference has run 341105 ms "
+               "(busy_timeout_ms=300000); the previous request has likely wedged "
+               "and cannot be cancelled")
+        info = self.server.classify_music_busy(503, self._busy_body(msg))
+        self.assertIsNotNone(info)
+        self.assertEqual(info['kind'], 'wedged')
+        self.assertEqual(info['message'], msg)
+        self.assertEqual(info['elapsed_ms'], 341105)
+        self.assertEqual(info['busy_timeout_ms'], 300000)
+
+    def test_lock_timeout_template_exact_observed_string(self):
+        msg = ("model 'ace-music-flash' is busy: timed out after 300000 ms waiting "
+               "for the inference lock")
+        info = self.server.classify_music_busy(503, self._busy_body(msg))
+        self.assertIsNotNone(info)
+        self.assertEqual(info['kind'], 'lock_timeout')
+        self.assertEqual(info['message'], msg)
+        self.assertEqual(info['waited_ms'], 300000)
+
+    def test_non_503_is_never_classified(self):
+        msg = ("model 'ace-music-flash' is busy: timed out after 300000 ms waiting "
+               "for the inference lock")
+        self.assertIsNone(self.server.classify_music_busy(200, self._busy_body(msg)))
+        self.assertIsNone(self.server.classify_music_busy(500, self._busy_body(msg)))
+
+    def test_non_json_and_bad_shapes(self):
+        self.assertIsNone(self.server.classify_music_busy(503, b'not json at all'))
+        self.assertIsNone(self.server.classify_music_busy(503, b'[]'))
+        self.assertIsNone(self.server.classify_music_busy(503, b'{}'))
+        self.assertIsNone(self.server.classify_music_busy(
+            503, b'{"error": "server_busy"}'))  # error must be a dict
+        self.assertIsNone(self.server.classify_music_busy(
+            503, json.dumps({'error': {'type': 'server_busy'}}).encode()))  # no message
+
+    def test_wrong_error_type_is_not_classified(self):
+        msg = ("model 'ace-music-flash' is busy: timed out after 300000 ms waiting "
+               "for the inference lock")
+        self.assertIsNone(self.server.classify_music_busy(
+            503, self._busy_body(msg, typ='rate_limited')))
+        self.assertIsNone(self.server.classify_music_busy(
+            503, self._busy_body(msg, typ='model_overloaded')))
+
+    def test_unrelated_or_near_miss_messages_are_not_classified(self):
+        self.assertIsNone(self.server.classify_music_busy(
+            503, self._busy_body('model is busy, try again later')))
+        self.assertIsNone(self.server.classify_music_busy(
+            503, self._busy_body('upstream connect error or disconnect/reset before headers')))
+        # near-miss templates must not match (exact strings only)
+        self.assertIsNone(self.server.classify_music_busy(
+            503, self._busy_body("model 'ace-music-flash' is busy: current inference "
+                                 "has run 341105 ms; retry later")))
+        self.assertIsNone(self.server.classify_music_busy(
+            503, self._busy_body("model 'ace-music-flash' is busy: timed out after "
+                                 "300000 ms waiting for the render lock")))
+
+    def test_body_may_arrive_as_str(self):
+        msg = ("model 'x' is busy: timed out after 30000 ms waiting "
+               "for the inference lock")
+        info = self.server.classify_music_busy(503, self._busy_body(msg).decode())
+        self.assertIsNotNone(info)
+        self.assertEqual(info['kind'], 'lock_timeout')
+    def test_control_characters_including_c1_are_rejected(self):
+        for bad in ('\x85', '\x9b', '\x80'):
+            msg = ("model 'a" + bad + "b' is busy: timed out after 300000 ms waiting "
+                   "for the inference lock")
+            self.assertIsNone(self.server.classify_music_busy(
+                503, self._busy_body(msg)), repr(bad))
+        msg = ("model 'a' is busy: timed out after 300000 ms waiting "
+               "for the inference lock\n")
+        self.assertIsNone(self.server.classify_music_busy(503, self._busy_body(msg)))
+
+    def test_control_characters_are_rejected(self):
+        # log-injection guard: a control character anywhere in the message
+        # (newline, NUL, ANSI escape) must never classify — a classified
+        # message is logged verbatim by the recovery path
+        base = ("model 'ace-music-flash' is busy: timed out after 300000 ms waiting "
+                "for the inference lock")
+        self.assertIsNone(self.server.classify_music_busy(
+            503, self._busy_body(base + '\n')))
+        self.assertIsNone(self.server.classify_music_busy(
+            503, self._busy_body(base.replace('inference lock', 'inference\nlock'))))
+        self.assertIsNone(self.server.classify_music_busy(
+            503, self._busy_body("model 'a\x00b' is busy: timed out after 300000 ms "
+                                 "waiting for the inference lock")))
+        self.assertIsNone(self.server.classify_music_busy(
+            503, self._busy_body('\x1b[31m' + base)))
+
+    def test_model_id_and_numbers_are_bounded(self):
+        # a hostile body cannot smuggle an unbounded model id or a huge
+        # millisecond number through the capture groups
+        self.assertIsNone(self.server.classify_music_busy(
+            503, self._busy_body("model 'ace-music-flash' is busy: timed out after "
+                                 + '9' * 5000 + " ms waiting for the inference lock")))
+        self.assertIsNone(self.server.classify_music_busy(
+            503, self._busy_body("model 'ace-music-flash' is busy: timed out after "
+                                 + '9' * 19 + " ms waiting for the inference lock")))
+        self.assertIsNone(self.server.classify_music_busy(
+            503, self._busy_body("model '" + 'x' * 200 + "' is busy: timed out after "
+                                 "300000 ms waiting for the inference lock")))
+        # ...but the largest in-range values still classify
+        msg = ("model 'ace-music-flash' is busy: timed out after " + '9' * 18 +
+               " ms waiting for the inference lock")
+        info = self.server.classify_music_busy(503, self._busy_body(msg))
+        self.assertIsNotNone(info)
+        self.assertEqual(info['waited_ms'], int('9' * 18))
+
+
+class MusicRecoveryGuardTests(unittest.TestCase):
+    """recover_music_backend guard rails: unconfigured -> False, cooldown
+    suppresses without executing the command, allowed attempt runs it."""
+
+    @classmethod
+    def setUpClass(cls):
+        # keep the in-process server import from touching the real DATA_DIR /
+        # ARCHIVE_DIR defaults (module import creates them), mirroring
+        # MusicBusyClassifierTests — a standalone run of this class must not
+        # create real dirs in the tree or the user library
+        tmp = tempfile.mkdtemp(prefix='airadio-recovery-guard-')
+        cls._tmp = tmp
+        os.environ.setdefault('DATA_DIR', os.path.join(tmp, 'data'))
+        os.environ.setdefault('RADIO_DIR', os.path.join(tmp, 'radio'))
+        os.environ.setdefault('ARCHIVE_DIR', os.path.join(tmp, 'archive'))
+        import server
+        cls.server = server
+
+    @classmethod
+    def tearDownClass(cls):
+        import shutil
+        shutil.rmtree(getattr(cls, '_tmp', ''), ignore_errors=True)
+
+    def setUp(self):
+        s = self.server
+        self._saved = (s.MUSIC_RECOVERY_CMD, s.MUSIC_RECOVERY_LAST,
+                       s.MUSIC_RECOVERY_COOLDOWN_S, s.MUSIC_RECOVERY_WAIT_S,
+                       s.MUSIC_RECOVERY_TIMEOUT_S, s.MUSIC_API)
+
+    def tearDown(self):
+        (self.server.MUSIC_RECOVERY_CMD, self.server.MUSIC_RECOVERY_LAST,
+         self.server.MUSIC_RECOVERY_COOLDOWN_S, self.server.MUSIC_RECOVERY_WAIT_S,
+         self.server.MUSIC_RECOVERY_TIMEOUT_S, self.server.MUSIC_API) = self._saved
+
+    def _marker_script(self, tmp):
+        marker = os.path.join(tmp, 'ran')
+        script = os.path.join(tmp, 'recover.sh')
+        with open(script, 'w') as f:
+            f.write(f'#!/bin/sh\ntouch {marker}\n')
+        os.chmod(script, 0o755)
+        return script, marker
+
+    def test_unconfigured_returns_false_without_running(self):
+        s = self.server
+        s.MUSIC_RECOVERY_CMD = ''
+        s.MUSIC_RECOVERY_LAST = 0.0
+        self.assertFalse(s.recover_music_backend({'kind': 'wedged', 'message': 'x'}))
+
+    def test_cooldown_suppresses_without_executing(self):
+        import shutil, time
+        tmp = tempfile.mkdtemp(prefix='airadio-recovery-')
+        try:
+            s = self.server
+            script, marker = self._marker_script(tmp)
+            s.MUSIC_RECOVERY_CMD = script
+            s.MUSIC_RECOVERY_COOLDOWN_S = 600
+            s.MUSIC_RECOVERY_LAST = time.time()  # attempted seconds ago
+            self.assertFalse(s.recover_music_backend({'kind': 'wedged', 'message': 'x'}))
+            self.assertFalse(os.path.exists(marker), 'cooldown must not run the command')
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_allowed_attempt_executes_command_and_reserves_slot(self):
+        import shutil
+        tmp = tempfile.mkdtemp(prefix='airadio-recovery-')
+        try:
+            s = self.server
+            script, marker = self._marker_script(tmp)
+            s.MUSIC_RECOVERY_CMD = script
+            s.MUSIC_RECOVERY_COOLDOWN_S = 0
+            s.MUSIC_RECOVERY_TIMEOUT_S = 10
+            s.MUSIC_RECOVERY_WAIT_S = 0   # health poll gives up immediately
+            s.MUSIC_API = 'http://127.0.0.1:1'  # nothing listens; poll fails fast
+            s.MUSIC_RECOVERY_LAST = 0.0
+            # backend never comes back here, so the call returns False — but
+            # the command must have run and the timestamp reserved
+            self.assertFalse(s.recover_music_backend({'kind': 'lock_timeout', 'message': 'x'}))
+            self.assertTrue(os.path.exists(marker), 'allowed attempt must run the command')
+            self.assertGreater(s.MUSIC_RECOVERY_LAST, 0.0)
+            # a second immediate call is now inside the cooldown window
+            s.MUSIC_RECOVERY_COOLDOWN_S = 600  # as in the default config
+            os.remove(marker)
+            self.assertFalse(s.recover_music_backend({'kind': 'wedged', 'message': 'x'}))
+            self.assertFalse(os.path.exists(marker), 'cooldown must not run the command')
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class EnvIntKnobTests(unittest.TestCase):
+    """_env_int bounds the music recovery/busy knobs: malformed falls back to
+    the default, out-of-range clamps into [lo, hi], and huge digit strings
+    cannot overflow (Python 3.11+ rejects >4300-digit ints with ValueError)."""
+
+    @classmethod
+    def setUpClass(cls):
+        # keep the in-process server import from touching the real DATA_DIR /
+        # ARCHIVE_DIR defaults (module import creates them)
+        tmp = tempfile.mkdtemp(prefix='airadio-envint-')
+        cls._tmp = tmp
+        os.environ.setdefault('DATA_DIR', os.path.join(tmp, 'data'))
+        os.environ.setdefault('RADIO_DIR', os.path.join(tmp, 'radio'))
+        os.environ.setdefault('ARCHIVE_DIR', os.path.join(tmp, 'archive'))
+        import server
+        cls.server = server
+
+    @classmethod
+    def tearDownClass(cls):
+        import shutil
+        shutil.rmtree(getattr(cls, '_tmp', ''), ignore_errors=True)
+
+    def setUp(self):
+        self._saved = os.environ.get('T_KNOB')
+
+    def tearDown(self):
+        if self._saved is None:
+            os.environ.pop('T_KNOB', None)
+        else:
+            os.environ['T_KNOB'] = self._saved
+
+    def _set(self, val):
+        if val is None:
+            os.environ.pop('T_KNOB', None)
+        else:
+            os.environ['T_KNOB'] = val
+
+    def test_malformed_and_empty_fall_back_to_default(self):
+        e = self.server._env_int
+        self._set(None)
+        self.assertEqual(e('T_KNOB', 7), 7)
+        self._set('')
+        self.assertEqual(e('T_KNOB', 7), 7)
+        self._set('   ')
+        self.assertEqual(e('T_KNOB', 7), 7)
+        self._set('abc')
+        self.assertEqual(e('T_KNOB', 7), 7)
+        self._set('3.5')
+        self.assertEqual(e('T_KNOB', 7), 7)
+
+    def test_values_clamp_into_bounds(self):
+        e = self.server._env_int
+        self._set('-5')
+        self.assertEqual(e('T_KNOB', 7, lo=0, hi=100), 0)
+        self._set('-1')
+        self.assertEqual(e('T_KNOB', 7, lo=1, hi=100), 1)
+        self._set('0')
+        self.assertEqual(e('T_KNOB', 7, lo=0, hi=100), 0)
+        self._set('0')
+        self.assertEqual(e('T_KNOB', 7, lo=1, hi=100), 1)
+        self._set('101')
+        self.assertEqual(e('T_KNOB', 7, lo=0, hi=100), 100)
+        self._set('50')
+        self.assertEqual(e('T_KNOB', 7, lo=0, hi=100), 50)
+
+    def test_huge_values_cannot_overflow(self):
+        e = self.server._env_int
+        self._set('9' * 5000)
+        # Python 3.11+ rejects >4300-digit strings (ValueError -> default);
+        # older interpreters parse the huge int and clamp it to hi. Either
+        # way the result is bounded and no OverflowError escapes.
+        val = e('T_KNOB', 7, lo=0, hi=86400)
+        self.assertIn(val, (7, 86400))
+
+    def test_module_knob_defaults_are_in_range(self):
+        s = self.server
+        self.assertTrue(0 <= s.MUSIC_RECOVERY_COOLDOWN_S <= 86400)
+        self.assertTrue(1 <= s.MUSIC_RECOVERY_TIMEOUT_S <= 3600)
+        self.assertTrue(0 <= s.MUSIC_RECOVERY_WAIT_S <= 3600)
+        self.assertTrue(0 <= s.MUSIC_BUSY_TIMEOUT_MS <= 300000)
+
+
+class MusicApiNormalizationTests(unittest.TestCase):
+    """MUSIC_API is rstrip'd of trailing slashes like LLM_API, so the URLs
+    built as MUSIC_API + '/health' and MUSIC_API + '/v1/tasks/run' never
+    double the slash."""
+
+    def test_trailing_slash_is_stripped_at_import(self):
+        import shutil
+        tmp = tempfile.mkdtemp(prefix='airadio-slash-')
+        env = dict(os.environ)
+        env.update({
+            'DATA_DIR': os.path.join(tmp, 'data'),
+            'RADIO_DIR': os.path.join(tmp, 'radio'),
+            'ARCHIVE_DIR': os.path.join(tmp, 'archive'),
+            'MUSIC_API': 'http://127.0.0.1:9/',
+        })
+        try:
+            p = subprocess.run(
+                [sys.executable, '-c',
+                 "import sys; sys.path.insert(0, 'webapp'); import server; "
+                 "print(server.MUSIC_API); "
+                 "print(server.MUSIC_API + '/health')"],
+                cwd=REPO, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=60)
+            self.assertEqual(p.returncode, 0, p.stdout)
+            out = p.stdout.split()
+            self.assertEqual(out[0], 'http://127.0.0.1:9',
+                             'MUSIC_API must not keep its trailing slash')
+            self.assertEqual(out[1], 'http://127.0.0.1:9/health')
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -406,11 +406,17 @@ class DeskTests(unittest.TestCase):
 
     def test_10_desk_page_assets(self):
         # every local asset the desk page (and the inline player scripts
-        # behind it) reference must resolve unauthenticated
-        assets = ['/style.css', '/app.js', '/bootstrap.js', '/radio-validate.js', '/radio-inline.css',
-                  '/radio/playlist.js', '/radio/assets/radio.js',
-                  '/queue-view.js',
-                  '/radio/player-info.js?v=12', '/radio/assets/style.css',
+        # behind it) reference must resolve unauthenticated. The script list
+        # is parsed from the page itself (query string kept for the request),
+        # so new desk modules and cache-buster bumps need no test edit.
+        import re
+        with open(os.path.join(REPO, 'webapp', 'static', 'index.html'), encoding='utf-8') as f:
+            desk_html = f.read()
+        script_srcs = re.findall(r'<script\s+src="([^"]+)"', desk_html)
+        self.assertTrue(script_srcs, 'desk page references no scripts — parser is wrong')
+        assets = script_srcs + [
+                  '/style.css', '/radio-inline.css',
+                  '/radio/assets/style.css',
                   '/radio/assets/geist.woff2', '/radio/assets/reactor.jpg',
                   '/radio/manifest.webmanifest',
                   '/radio/assets/icon-192.png', '/radio/assets/icon-512.png',

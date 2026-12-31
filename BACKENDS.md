@@ -110,7 +110,35 @@ will fail with `no audio field in response`.
   The HTTP client uses a 3,600-second socket timeout.
 - The worker checks the host and port before rendering. Two consecutive failed checks
   during a render, about 20 seconds apart, cause it to close the connection. Specify the
-  port explicitly for HTTPS, since the TCP check defaults to port 80.
+  port explicitly for HTTPS, since the TCP check defaults to port 80. Those checks stand
+  down while a wedge recovery below is restarting the backend — the port is legitimately
+  down across a restart — and resume for the single retry, so a genuinely dead backend
+  during the retry still aborts the render and is reported as going offline.
+- A single-slot backend that is already busy answers `POST /v1/tasks/run` with HTTP 503
+  and a JSON `error.type` of `server_busy`. Two message shapes are recognized: a wedged
+  holder —
+  `model '<id>' is busy: current inference has run <N> ms (busy_timeout_ms=<M>); the
+  previous request has likely wedged and cannot be cancelled` — and a lock wait that
+  timed out — `model '<id>' is busy: timed out after <M> ms waiting for the inference
+  lock`. Because the desk renders one job at a time, this 503 means the lock is held by
+  an inference the desk never started (an orphan from a previous process or another
+  client), so the job fails as today unless auto-recovery is configured: set
+  `MUSIC_RECOVERY_CMD` (see CODING_STANDARDS.md) to a command that restarts the dedicated
+  music backend. On a classified `server_busy` 503 the desk runs that command once,
+  waits for `/health` to report `ok`, and retries the same job once. The command must be
+  a **synchronous** restart: it must exit only once the backend process has been restarted
+  again (for example `systemctl restart <unit>`, not `systemctl --no-block restart
+  <unit>`). It runs in its own session with its output discarded — only the command name
+  and exit code are logged, never the full command line or its output — and on timeout
+  (`MUSIC_RECOVERY_TIMEOUT_S`) the whole process group is killed so no grandchild of the
+  restart survives the attempt. The cooldown (`MUSIC_RECOVERY_COOLDOWN_S`) is reserved
+  when an attempt starts, so a failed attempt counts against it too: a restart that keeps
+  failing cannot hammer the backend, and the job fails through the normal path instead.
+  The backend must be dedicated to this desk — recovery restarts it regardless of other
+  clients — and recovery triggers only on the parsed 503, never on render age, so a
+  legitimate in-flight long render is never interrupted.
+  `MUSIC_BUSY_TIMEOUT_MS` (default 30000) shortens the desk's own lock wait so it fails
+  fast instead of queueing behind another client's inference.
 - Poll `GET /api/jobs/{job_id}` on **ai-radio**. A failed job has an `error` field.
   On success the worker writes `DATA_DIR/audio/{job_id}.wav` and sets `status` to `done`.
   Titling, MP3 encoding and archiving finish separately. The MP3 encoder uses `ffmpeg`

@@ -2328,6 +2328,132 @@ function decoratedRows(rowsEl) {
     }
   }
 
+  /* ---- S. loading/buffering indicator in the now-playing bar ---- */
+  console.log('\nS. loading/buffering indicator');
+  {
+    const plS = [
+      { title: 'Load Track', artist: 'A × B', src: './tracks/s1.mp3', duration: 10 },
+      { title: 'Next Track', artist: 'C × D', src: './tracks/s2.mp3', duration: 12 },
+    ];
+    const infoS = { tracks: [
+      { src: 'tracks/s1.mp3', job_id: 'jobs1', title: 'Load Track', duration_sec: 10,
+        artists: [{ name: 'A', role: 'a', style: 's', about: '', links: {}, members: [] }] },
+      { src: 'tracks/s2.mp3', job_id: 'jobs2', title: 'Next Track', duration_sec: 12,
+        artists: [{ name: 'C', role: 'a', style: 's', about: '', links: {}, members: [] }] },
+    ] };
+    const mkLoadEnv = () => {
+      const env = freshEnv({ playlist: plS, jsonInfo: infoS, audio: true });
+      const w = wireInfluenceEnv(env, plS, 0);
+      return { env, w };
+    };
+    const textOf = (ind) => {
+      const t = ind && ind.querySelector('.radio-loading-text');
+      return t ? t.textContent : '';
+    };
+
+    /* 1. the indicator exists inside .current .copy and is hidden initially */
+    const a = mkLoadEnv();
+    await sleep(30);
+    const ind = a.w.copy.querySelector('.radio-loading');
+    check('loading indicator created inside .current .copy, hidden initially',
+      !!ind && ind.hidden === true);
+    check('indicator is a polite status live region',
+      !!ind && ind.getAttribute('role') === 'status'
+      && ind.getAttribute('aria-live') === 'polite');
+
+    /* 2. slow play(): the play event with readyState < HAVE_FUTURE_DATA
+       shows at once, before any data arrives */
+    a.env.audio.paused = false;
+    a.env.audio.readyState = 1; /* HAVE_METADATA */
+    a.env.audio.currentTime = 0;
+    a.env.fireAudio('play');
+    check('play with readyState < 3 shows "Loading…"',
+      ind.hidden === false && textOf(ind) === 'Loading\u2026', textOf(ind));
+
+    /* 3. data ready: canplay hides; playing hides and marks the track started */
+    a.env.audio.readyState = 3;
+    a.env.fireAudio('canplay');
+    check('canplay hides the indicator', ind.hidden === true);
+    a.env.fireAudio('playing');
+    check('playing hides the indicator', ind.hidden === true);
+
+    /* 4. mid-play stall: waiting/stalled while not paused show "Buffering…";
+       recovery and an explicit pause hide it again */
+    a.env.audio.currentTime = 42;
+    a.env.audio.paused = false;
+    a.env.fireAudio('waiting');
+    check('mid-play waiting shows "Buffering…"',
+      ind.hidden === false && textOf(ind) === 'Buffering\u2026', textOf(ind));
+    a.env.fireAudio('canplay');
+    check('canplay after a stall hides the indicator', ind.hidden === true);
+    a.env.fireAudio('stalled');
+    check('stalled while playing shows the indicator again', ind.hidden === false);
+    a.env.audio.paused = true;
+    a.env.fireAudio('pause');
+    check('pause while loading hides the indicator', ind.hidden === true);
+
+    /* 5. a legitimately paused/selected track stays hidden */
+    const b = mkLoadEnv();
+    await sleep(30);
+    const indB = b.w.copy.querySelector('.radio-loading');
+    b.env.audio.paused = true;
+    b.env.audio.setAttribute('src', './tracks/s1.mp3');
+    b.env.fireAudio('loadstart');
+    check('paused track selection (loadstart while paused) stays hidden',
+      !!indB && indB.hidden === true);
+    b.env.audio.paused = false;
+    b.env.audio.currentTime = 0;
+    b.env.fireAudio('loadstart');
+    check('loadstart while playback is starting shows "Loading…"',
+      indB.hidden === false && textOf(indB) === 'Loading\u2026', textOf(indB));
+
+    /* 6. source change resets the started flag: the new track is Loading…
+       even though the previous one had reached 'playing' */
+    b.env.fireAudio('playing');
+    b.env.audio.currentTime = 90;
+    b.env.audio.paused = false;
+    b.env.audio.currentTime = 0;
+    b.env.audio.setAttribute('src', './tracks/s2.mp3');
+    b.env.fireAudio('loadstart');
+    check('source change resets to "Loading…" (previous track had started)',
+      indB.hidden === false && textOf(indB) === 'Loading\u2026', textOf(indB));
+
+    /* 7. error / ended / abort / emptied all hide the indicator */
+    b.env.fireAudio('error');
+    check('error hides the indicator', indB.hidden === true);
+    b.env.audio.paused = false;
+    b.env.fireAudio('waiting');
+    b.env.fireAudio('ended');
+    check('ended hides the indicator', indB.hidden === true);
+    b.env.audio.paused = false;
+    b.env.fireAudio('stalled');
+    b.env.fireAudio('abort');
+    check('abort hides the indicator', indB.hidden === true);
+    b.env.audio.paused = false;
+    b.env.fireAudio('waiting');
+    b.env.fireAudio('emptied');
+    check('emptied hides the indicator', indB.hidden === true);
+
+    /* 8. missing .current/.copy (list-only embed) or #audio never throws */
+    const c = freshEnv({ playlist: plS, jsonInfo: infoS, audio: true });  // no .current
+    await sleep(30);
+    let threwS = false;
+    try {
+      c.audio.paused = false;
+      c.fireAudio('play');
+      c.fireAudio('waiting');
+      c.fireAudio('error');
+    } catch (e) { threwS = true; }
+    check('no .current/.copy: audio events do not throw and create no indicator',
+      !threwS && !c.doc.body.querySelector('.radio-loading'));
+    const d = freshEnv({ playlist: plS, jsonInfo: infoS, audio: false });
+    wireInfluenceEnv(d, plS, 0);
+    await sleep(30);
+    const indD = d.doc.body.querySelector('.radio-loading');
+    check('missing #audio: indicator still created, hidden, no throw',
+      !!indD && indD.hidden === true);
+  }
+
   /* ---- O. span guard: freshEnv + its extracted helper stay <= 80 lines
      (code-audit long_function threshold; this fails before the nightly
      audit re-files) ---- */
