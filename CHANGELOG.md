@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.4 — 2026-12-31
+
+### Fixed
+
+- **Mobile desk Radio playlist rows**: at narrow widths the desk's manage controls
+  (remove, move up/down) squeezed the track button so titles collapsed and the active
+  row's duration overlapped the info button. The track now claims the full row width and
+  the manage controls wrap to a second, right-aligned line, keeping title, artist and
+  duration readable on phones.
+
 ## 0.1.3 — 2026-12-31
 
 ### Added

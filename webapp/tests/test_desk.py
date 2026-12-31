@@ -458,6 +458,14 @@ class DeskTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0,
                          'scope_player_css.py --check failed: %s'
                          % proc.stdout.decode('utf-8', 'replace'))
+        # narrow desk rows carry manage controls; keep the wrapped layout rule
+        # that prevents the active row duration overflowing under the info button
+        with open(os.path.join(REPO, 'webapp', 'radio', 'player-info.css')) as f:
+            info_css = f.read()
+        self.assertIn('html.desk-manage .row .track{flex:1 1 100%;width:100%}', info_css)
+        with open(os.path.join(REPO, 'webapp', 'static', 'radio-inline.css')) as f:
+            inline_css = f.read()
+        self.assertIn('#radio-root.desk-manage .row .track{flex:1 1 100%;width:100%}', inline_css)
 
     def test_12_add_artist_job_contract(self):
         # POST /api/artists/add is a background job with a pollable status;

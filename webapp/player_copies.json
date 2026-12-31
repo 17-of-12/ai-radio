@@ -3,7 +3,7 @@
     "ai-radio": {
       "dir": "webapp/radio",
       "expected": {
-        "player-info.css": "dd7597e3ffbfa27470f95f523788726a1415c5bb7d3e7f81367b3a84ec28f0b0",
+        "player-info.css": "f7315528848d9c025b919b180915fe11877b1d155dd298099f0b5367bbf369a3",
         "player-info.js": "2b4f09949b5dda74a1ec8f726b6ec41a27453fc8580cb8db8800ab598dd3c70c"
       }
     }
