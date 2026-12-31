@@ -398,6 +398,14 @@
   #radio-root .move-ctl{display:inline-flex}
   #radio-root .drag-btn{display:none}
 }
+/* Narrow desk-manage rows carry the extra manage controls (remove, move
+   up/down). Let the track claim the full row width so its title, artist and
+   duration stay readable and never spill under the first action button; the
+   manage controls wrap onto a second, right-aligned line below it. */
+@media(max-width:640px){
+  #radio-root.desk-manage .row{flex-wrap:wrap;padding:4px 4px 2px;justify-content:flex-end}
+  #radio-root.desk-manage .row .track{flex:1 1 100%;width:100%}
+}
 #radio-root .drag-btn .ti-ico{
   width:15px;
   height:15px;
