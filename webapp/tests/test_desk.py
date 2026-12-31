@@ -13,6 +13,7 @@ scratch dir, then runs this module with unittest. The env contract:
 
     AIRADIO_BASE      base URL of the throwaway desk (http://127.0.0.1:PORT)
     AIRADIO_PASSWORD  the throwaway login password
+    AIRADIO_API_TOKEN the throwaway API bearer token
     AIRADIO_REPO      repo root (catalog lives at <repo>/fusion)
     AIRADIO_SCRATCH   the /tmp scratch dir (this suite may write there)
 
@@ -57,6 +58,7 @@ import urllib.request
 
 BASE = os.environ['AIRADIO_BASE']
 PASSWORD = os.environ['AIRADIO_PASSWORD']
+API_TOKEN = os.environ['AIRADIO_API_TOKEN']
 REPO = os.environ['AIRADIO_REPO']
 SCRATCH = os.environ['AIRADIO_SCRATCH']
 
@@ -937,6 +939,49 @@ class DeskTests(unittest.TestCase):
         self.assertEqual(st, 200, 'an existing MP3 must survive WAV pruning')
         self.assertGreater(len(body), 100)
 
+
+
+    def test_26_api_token_auth(self):
+        auth = {'Authorization': 'Bearer ' + API_TOKEN}
+        st, _, body = request('GET', '/api/me', headers=auth)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body), {'authed': True, 'password_set': True})
+        st, _, body = request('GET', '/api/catalog', headers=auth)
+        self.assertEqual(st, 200)
+        self.assertGreaterEqual(len(json.loads(body)['artists']), 22)
+        # state-changing POST with a bearer token needs no cookie or Origin
+        st, _, body = request('POST', '/api/fusion/suggest',
+                              {'a': 'The Stupendium', 'b': 'The Cog is Dead', 'lead': 'a'},
+                              headers=auth)
+        self.assertEqual(st, 200, body[:200])
+        self.assertTrue(json.loads(body).get('draft'))
+        # malformed/invalid bearer credentials are rejected, and an explicit
+        # invalid Authorization header does not fall back to a valid cookie
+        for bad in ('Bearer wrong', 'Bearer ' + API_TOKEN + ' extra', 'Basic abc',
+                    'Bearer', 'not-a-scheme'):
+            st, _, _ = request('GET', '/api/jobs', headers={'Authorization': bad})
+            self.assertEqual(st, 401, f'{bad!r} must be 401, got {st}')
+            st, _, me_body = request('GET', '/api/me', headers={'Authorization': bad})
+            self.assertEqual(st, 200)
+            self.assertFalse(json.loads(me_body)['authed'])
+        st, _, _ = request('GET', '/api/catalog', cookie=COOKIE,
+                           headers={'Authorization': 'Bearer wrong'})
+        self.assertEqual(st, 401, 'invalid bearer must not fall back to cookie')
+        # CSRF guard still applies when a bearer token is present
+        st, _, _ = request('POST', '/api/fusion/suggest',
+                           {'a': 'The Stupendium', 'b': 'The Cog is Dead'},
+                           headers={**auth, 'Origin': 'https://evil.example'})
+        self.assertEqual(st, 403)
+        # the token is independent of login sessions and logout
+        st, hd, _ = request('POST', '/api/login', {'password': PASSWORD})
+        self.assertEqual(st, 200)
+        temp_cookie = hd.get('Set-Cookie', '').split(';', 1)[0]
+        st, _, _ = request('POST', '/api/logout', {}, cookie=temp_cookie)
+        self.assertEqual(st, 200)
+        st, _, _ = request('GET', '/api/catalog', headers=auth)
+        self.assertEqual(st, 200)
+        st, _, _ = request('GET', '/api/catalog', cookie=COOKIE)
+        self.assertEqual(st, 200)
 
 if __name__ == '__main__':
     unittest.main()

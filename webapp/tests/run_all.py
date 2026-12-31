@@ -17,8 +17,8 @@ Runs the unit, contract, cover-isolation, player and JS-validator suites; all mu
      so the tree's real job store (webapp/data) and the library
      (~/.local/share/ai-radio) are never touched. The backends are the
      throwaway stubs (backends/stubs/serve.py) — no GPU, no models. The
-     login password is generated at runtime and never appears in this file.
-     The tree's exported player (webapp/radio) is mirrored into the scratch
+     login password and API bearer token are generated at runtime and never
+     appear in this file. The tree's exported player (webapp/radio) is mirrored into the scratch
      RADIO_DIR first, so the desk serves /radio/ exactly as production would.
 
   2. The player harness (node webapp/radio/test-player-info.js), run from
@@ -103,12 +103,14 @@ def main():
         print('ai-radio tests: stub backends up '
               f'(music {music_p}, image {image_p}, llm {llm_p})', flush=True)
 
-        # throwaway login password — runtime-generated, never checked in
+        # throwaway login password + API bearer token — runtime-generated,
+        # never checked in
         pw = secrets.token_hex(8)
         pw_file = os.path.join(scratch, 'pw.txt')
         with open(pw_file, 'w', encoding='utf-8') as f:
             f.write(pw)
         os.chmod(pw_file, 0o600)
+        api_token = secrets.token_urlsafe(32)
 
         # mirror the tree's exported player into the scratch RADIO_DIR so
         # the desk serves /radio/ exactly as production would (the publish
@@ -117,9 +119,11 @@ def main():
                         os.path.join(scratch, 'radio'), dirs_exist_ok=True)
 
         env = dict(os.environ)
+        env.pop('RADIO_API_TOKENS_FILE', None)
         env.update({
             'PORT': str(desk_p),
             'RADIO_HOST': '127.0.0.1',
+            'RADIO_API_TOKEN': api_token,
             'CATALOG_DIR': REPO,
             'DATA_DIR': os.path.join(scratch, 'data'),
             'RADIO_DIR': os.path.join(scratch, 'radio'),
@@ -142,6 +146,7 @@ def main():
         env2.update({
             'AIRADIO_BASE': f'http://127.0.0.1:{desk_p}',
             'AIRADIO_PASSWORD': pw,
+            'AIRADIO_API_TOKEN': api_token,
             'AIRADIO_REPO': REPO,
             'AIRADIO_SCRATCH': scratch,
         })
