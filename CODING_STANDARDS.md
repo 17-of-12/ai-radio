@@ -164,7 +164,9 @@ its own, the concatenation in load order compiles (no duplicate top-level
   Check them separately.
 - The desk never silently starts open. When a password is configured via
   `RADIO_PASSWORD_FILE`, an unreadable or empty file is a hard startup
-  failure (the app refuses to start), not a warning.
+  failure (the app refuses to start), not a warning. The same fail-closed rule
+  applies to `RADIO_API_TOKENS_FILE` and `RADIO_API_TOKEN`: malformed, empty,
+  short or duplicate token configuration stops startup.
 - The player JS (`player-info.js`) decorates playlist rows and bails
   silently on any fetch/parse failure: a broken `radio-info.json` must
   degrade the page to the plain player, never break it. Keep that
@@ -177,9 +179,11 @@ its own, the concatenation in load order compiles (no duplicate top-level
 
 - The app prints a startup banner with the configured backend URLs. Keep
   credentials out of those URLs and out of the banner.
-- Never log the desk password. It lives in an env var or a `0600` file
-  (`RADIO_PASSWORD_FILE`) and stays out of the checkout, command output, and
-  handoff notes.
+- Never log the desk password or API bearer tokens. The password lives in an
+  env var or a `0600` file (`RADIO_PASSWORD_FILE`); tokens live in
+  `RADIO_API_TOKEN` or a `0600` `RADIO_API_TOKENS_FILE`. Only SHA-256 digests of
+  tokens are kept in memory. All of them stay out of the checkout, command
+  output, logs and handoff notes.
 - Job state is the log of record: `DATA_DIR/jobs.json` (status, error,
   timestamps) and the desk's Queue view. Worker progress is visible there,
   not in a separate log stream.
@@ -197,6 +201,8 @@ read by the app process from the environment that starts `webapp/server.py`
 | `PORT` | `8310` | `server.py` — web app port |
 | `RADIO_PASSWORD_FILE` | unset | `server.py` — desk password from a `0600` file; unreadable/empty file stops startup |
 | `RADIO_PASSWORD` | unset | `server.py` — desk password directly; takes precedence over the file |
+| `RADIO_API_TOKEN` | unset | `server.py` — optional single bearer token for API clients (label `env`); needs a password gate to matter |
+| `RADIO_API_TOKENS_FILE` | unset | `server.py` — optional `label:token` lines file (mode `0600`) for multiple bearer tokens; merged with the env token; read once at startup |
 | `RADIO_PUBLIC` | `1` | `server.py` — `1` serves `/radio/` without login; `0` applies the desk login to the player too |
 | `RADIO_TRUSTED_PROXIES` | empty | `server.py` — proxy IPs/CIDRs whose `X-Forwarded-For`/`X-Forwarded-Proto` headers are trusted; empty ignores forwarded headers |
 | `RADIO_ALLOWED_HOSTS` | empty | `server.py` — extra public hostnames accepted in `Host` (loopback and a concrete `RADIO_HOST` are always allowed) |

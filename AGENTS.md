@@ -1,7 +1,9 @@
 # Working on ai-radio
 
-Start with the [walkthrough](README.md). Use [BACKENDS.md](BACKENDS.md) for the model
-APIs and [CHANGELOG.md](CHANGELOG.md) / [SECURITY.md](SECURITY.md) for release and hardening notes.
+Start with the [walkthrough](README.md). Use [API.md](API.md) for the authenticated HTTP API
+(including bearer tokens and copy-pasteable agent examples), [BACKENDS.md](BACKENDS.md) for
+the model APIs and [CHANGELOG.md](CHANGELOG.md) / [SECURITY.md](SECURITY.md) for release and
+hardening notes.
 
 ## Helping someone run the app
 
@@ -46,13 +48,16 @@ contracts as stubs and prints the environment lines to start the app.
   generation, roster setup, adding artists, and publish/order/delete calls. On a
   non-loopback bind, never leave an inference route reachable without auth. The preferred
   posture is the app default: `/radio/` plays without login, the desk and every `/api/*`
-  route except `/api/me` answer 401 without the session cookie.
+  route except `/api/me` answer 401 without the session cookie or a configured API bearer
+  token. API clients use `Authorization: Bearer` from `RADIO_API_TOKEN` or a `0600`
+  `RADIO_API_TOKENS_FILE`; see [API.md](API.md). Tokens are full-access desk credentials;
+  never print them or commit them.
 - **Pre-rendered demos are free.** Anything already rendered — demo audio, cover images,
   an exported station copy, sample jobs — costs nothing to hand out. Publish and serve it
   openly (README, demo sites, sample exports) without auth or approval friction; only a
   fresh render costs GPU time.
-- Keep credentials out of the checkout, command output and handoff notes. The app prints
-  backend URLs at startup. Check what data will leave the machine before using a remote model.
+- Keep credentials (the password and API bearer tokens) out of the checkout, command
+  output and handoff notes. The app prints backend URLs at startup. Check what data will leave the machine before using a remote model.
 - On an existing install, check for queued or active work before a restart. Queued jobs resume.
   A render in progress is marked failed. An interrupted Roster setup can resume automatically.
 

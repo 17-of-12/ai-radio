@@ -4,7 +4,7 @@ We asked a local music model to leave room between rap lines for a banjo and an 
 to answer. To hear how that went, play **I Am The Engine** (track 4) on
 [17 of 12 Radio](https://17of12.tech/radio/).
 
-**Release 0.1.4** is the current tagged public snapshot — see [CHANGELOG.md](CHANGELOG.md) and [SECURITY.md](SECURITY.md).
+**Release 0.1.5** is the current tagged public snapshot — see [CHANGELOG.md](CHANGELOG.md) and [SECURITY.md](SECURITY.md).
 
 **ai-radio** is the web app we built to make songs like that on our own hardware. Pick two artists
 and choose who leads. The app uses their catalog entries to draft a description of how they might
@@ -92,7 +92,9 @@ Archive and iTunes. Once both artists have artwork, the image model can combine 
 while the song renders.
 
 [BACKENDS.md](BACKENDS.md) lists the model files, request formats and ComfyUI workflow, along
-with ways to test without a GPU. If you're using a coding assistant, point it at [AGENTS.md](AGENTS.md).
+with ways to test without a GPU. If you're using a coding assistant, point it at [AGENTS.md](AGENTS.md). For scripted or
+agent access, read [API.md](API.md) for bearer-token auth, endpoint contracts and
+copy-pasteable examples.
 
 ## Share your station
 
@@ -138,6 +140,8 @@ default to empty. The default `LLM_MODEL` is `qwen4-35b-a3b`.
 | `PORT` | `8310` | Web app port. |
 | `RADIO_PASSWORD_FILE` | Unset | Read the app password from a file. |
 | `RADIO_PASSWORD` | Unset | Set the password directly. Takes precedence over the file. |
+| `RADIO_API_TOKEN` | Unset | Single bearer token for API clients (label `env`); only matters when a password gate is active. See [API.md](API.md). |
+| `RADIO_API_TOKENS_FILE` | Unset | Path to a `label:token` lines file for multiple API clients (mode `0600`); merged with `RADIO_API_TOKEN`; read at startup. |
 | `RADIO_PUBLIC` | `1` | Serve `/radio/` without a login, even when the app has a password. Set to `0` to apply the same login to the player. |
 | `RADIO_TRUSTED_PROXIES` | empty | Comma-separated proxy IPs/CIDRs whose `X-Forwarded-For` is trusted for the login throttle and `Secure` cookie flag. Leave empty for direct/loopback use; set it to your reverse proxy's address when a proxy forwards client requests (the client is taken as the rightmost untrusted hop). |
 | `RADIO_ALLOWED_HOSTS` | empty | Extra public hostnames accepted in the `Host` header (comma-separated, e.g. `radio.example.org`). Loopback names and a specific `RADIO_HOST` are always allowed; wildcard binds are not. A reverse proxy should preserve the original `Host` header or list the host it forwards here. |
@@ -161,6 +165,11 @@ default to empty. The default `LLM_MODEL` is `qwen4-35b-a3b`.
 - Session cookie is `HttpOnly`, `SameSite=Lax`, server-expired after 7 days (changing
   `RADIO_PASSWORD` invalidates every session) and marked `Secure` when a trusted reverse
   proxy reports HTTPS.
+- Scripted and agent clients can use `Authorization: Bearer <token>` from
+  `RADIO_API_TOKEN` or `RADIO_API_TOKENS_FILE` instead of a login cookie. On protected
+  routes a malformed or invalid bearer header returns 401 and does not fall back to a
+  cookie (`GET /api/me` reports `authed: false`); tokens have full desk access, are stored
+  only as SHA-256 digests in memory and require a restart to rotate. See [API.md](API.md).
 - State-changing `POST` routes require a JSON object body (`Content-Type:
   application/json`) and reject cross-origin `Origin`/`Referer` requests; malformed field
   types return a 400 JSON error instead of dropping the connection.

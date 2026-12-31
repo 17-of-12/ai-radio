@@ -18,6 +18,8 @@ Env:
   RADIO_HOST          bind address, default 127.0.0.1 (loopback)
   RADIO_PASSWORD      if set, all routes require a login cookie (POST /api/login)
   RADIO_PASSWORD_FILE password read from a file (fail closed); RADIO_PASSWORD wins
+  RADIO_API_TOKEN     optional bearer token for API clients (label "env")
+  RADIO_API_TOKENS_FILE  optional label:token lines file; both token sources merge
   MUSIC_API           text-to-music backend base URL (empty = not configured)
   IMAGE_API           image backend base URL (empty = not configured)
   LLM_API             LLM backend base URL (empty = not configured)
@@ -59,9 +61,9 @@ import provision
 HERE = os.path.dirname(os.path.abspath(__file__))
 try:
     with open(os.path.join(os.path.dirname(HERE), 'VERSION')) as _vf:
-        APP_VERSION = _vf.read().strip() or '0.1.4'
+        APP_VERSION = _vf.read().strip() or '0.1.5'
 except OSError:
-    APP_VERSION = '0.1.4'
+    APP_VERSION = '0.1.5'
 REPO = os.environ.get('CATALOG_DIR', os.path.dirname(HERE))
 DATA = os.environ.get('DATA_DIR', os.path.join(HERE, 'data'))
 RADIO_DIR = os.environ.get('RADIO_DIR', os.path.join(HERE, 'radio'))
@@ -146,6 +148,96 @@ def _resolve_password():
 
 
 PASSWORD = _resolve_password()
+
+# --- API bearer tokens ------------------------------------------------------
+# API tokens are an alternative credential to the login cookie for scripted and
+# agent clients. They are loaded once at startup (rotate by editing the file or
+# env and restarting), stored only as SHA-256 digests in memory, and compared
+# in constant time. Every token has full desk API access (same as the password)
+# until a scope model exists; protect the file like the password (mode 0600).
+API_TOKEN_MIN_LEN = 24
+API_TOKEN_MAX_LEN = 4096
+
+
+def _api_token_problem(token):
+    if len(token) < API_TOKEN_MIN_LEN:
+        return f'must be at least {API_TOKEN_MIN_LEN} characters'
+    if len(token) > API_TOKEN_MAX_LEN:
+        return f'must be at most {API_TOKEN_MAX_LEN} characters'
+    if any(ch.isspace() or not ch.isprintable() for ch in token):
+        return 'must not contain whitespace or control characters'
+    return ''
+
+
+def _resolve_api_tokens():
+    """Resolve bearer tokens from RADIO_API_TOKEN and RADIO_API_TOKENS_FILE.
+
+    The file has one token per line, optionally prefixed with a display label
+    (`label:token`); blank lines and # comments are ignored. A file or token
+    that is configured but invalid is a hard startup failure: misconfiguration
+    must never silently disable an authentication path or accept a weak token.
+    Returns {sha256_digest_bytes: label}; the plaintext token is never retained
+    or logged."""
+    entries = []
+    raw = os.environ.get('RADIO_API_TOKEN', '').strip()
+    if raw:
+        problem = _api_token_problem(raw)
+        if problem:
+            raise SystemExit(f'RADIO_API_TOKEN: token {problem} — refusing to start')
+        entries.append(('env', raw))
+    tf = os.environ.get('RADIO_API_TOKENS_FILE', '').strip()
+    if tf:
+        try:
+            with open(tf, encoding='utf-8') as f:
+                lines = f.read().splitlines()
+        except (OSError, UnicodeError) as e:
+            raise SystemExit(f'RADIO_API_TOKENS_FILE {tf}: cannot read ({e}) — refusing to start')
+        found = 0
+        for lineno, line in enumerate(lines, 1):
+            text = line.strip()
+            if not text or text.startswith('#'):
+                continue
+            if ':' in text:
+                label, token = text.split(':', 1)
+                label = label.strip() or f'line{lineno}'
+                token = token.strip()
+            else:
+                label, token = f'line{lineno}', text
+            if len(label) > 64 or any(not ch.isprintable() for ch in label):
+                raise SystemExit(
+                    f'RADIO_API_TOKENS_FILE {tf} line {lineno}: invalid label — refusing to start')
+            problem = _api_token_problem(token)
+            if problem:
+                raise SystemExit(
+                    f'RADIO_API_TOKENS_FILE {tf} line {lineno}: token {problem} — refusing to start')
+            entries.append((label, token))
+            found += 1
+        if not found:
+            raise SystemExit(f'RADIO_API_TOKENS_FILE {tf}: no tokens — refusing to start')
+    tokens = {}
+    for label, token in entries:
+        digest = hashlib.sha256(token.encode('utf-8')).digest()
+        if digest in tokens:
+            raise SystemExit(
+                f'API token for "{label}" duplicates "{tokens[digest]}" — refusing to start')
+        tokens[digest] = label
+    return tokens
+
+
+def api_token_label(token):
+    """Return the configured label for a bearer token, or None. Every stored
+    digest is compared (no early exit) so timing does not reveal token order."""
+    if not token or not API_TOKENS:
+        return None
+    digest = hashlib.sha256(token.encode('utf-8')).digest()
+    label = None
+    for known, name in API_TOKENS.items():
+        if secrets.compare_digest(known, digest):
+            label = name
+    return label
+
+
+API_TOKENS = _resolve_api_tokens()
 SESSION_COOKIE = 'radio_session'
 SESSION_TTL_S = 7 * 24 * 3600      # server-side expiry; matches the cookie Max-Age
 SESSIONS = {}                      # token -> issued-at unix time
@@ -2555,9 +2647,28 @@ class Handler(BaseHTTPRequestHandler):
                 return part.strip().split('=', 1)[1]
         return ''
 
+    def _bearer_token(self):
+        """None when no Authorization header is present; False when it is
+        present but malformed or duplicated; the token string otherwise."""
+        vals = self.headers.get_all('Authorization') or []
+        if not vals:
+            return None
+        if len(vals) != 1:
+            return False
+        raw = (vals[0] or '').strip()
+        parts = raw.split()
+        if len(parts) != 2 or parts[0].lower() != 'bearer':
+            return False
+        return parts[1]
+
     def _authed(self):
         if not PASSWORD:
             return True
+        token = self._bearer_token()
+        if token is not None:
+            # An explicitly supplied Authorization header is authoritative:
+            # never silently fall back to a cookie when the bearer is invalid.
+            return token is not False and api_token_label(token) is not None
         return session_valid(self._cookie_value())
 
     def _cookie_flags(self):

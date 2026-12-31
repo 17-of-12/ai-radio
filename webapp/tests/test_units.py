@@ -929,5 +929,179 @@ class MusicApiNormalizationTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+
+class ApiTokenAuthTests(unittest.TestCase):
+    """Bearer-token auth for API clients: startup loading, validation,
+    fail-closed misconfiguration, and HTTP behavior against the real handler."""
+
+    def _env(self, tmp, **overrides):
+        env = dict(os.environ)
+        env.pop('RADIO_API_TOKEN', None)
+        env.pop('RADIO_API_TOKENS_FILE', None)
+        env.update({
+            'DATA_DIR': os.path.join(tmp, 'data'),
+            'RADIO_DIR': os.path.join(tmp, 'radio'),
+            'ARCHIVE_DIR': os.path.join(tmp, 'archive'),
+            'CATALOG_DIR': REPO,
+            'RADIO_PASSWORD': 'api-password',
+        })
+        env.update(overrides)
+        return env
+
+    def _import(self, tmp, **overrides):
+        env = self._env(tmp, **overrides)
+        return subprocess.run(
+            [sys.executable, '-c', 'import sys; sys.path.insert(0, "webapp"); import server'],
+            cwd=REPO, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, timeout=60)
+
+    def test_token_sources_load_labels_and_hash(self):
+        import shutil
+        tmp = tempfile.mkdtemp(prefix='airadio-tokens-')
+        tok_a, tok_b, tok_env = 'A' * 32, 'B' * 32, 'C' * 32
+        tf = os.path.join(tmp, 'tokens')
+        with open(tf, 'w', encoding='utf-8') as f:
+            f.write('# comment line\n\nagent-one:' + tok_a + '\n' + tok_b + '\n')
+        os.chmod(tf, 0o600)
+        script = (
+            "import json, sys; sys.path.insert(0, 'webapp'); import server; "
+            "print(json.dumps({'a': server.api_token_label(%r), "
+            "'b': server.api_token_label(%r), 'env': server.api_token_label(%r), "
+            "'wrong': server.api_token_label('D' * 32), "
+            "'empty': server.api_token_label(''), "
+            "'count': len(server.API_TOKENS)}))"
+        ) % (tok_a, tok_b, tok_env)
+        try:
+            env = self._env(tmp, RADIO_API_TOKENS_FILE=tf, RADIO_API_TOKEN=tok_env)
+            p = subprocess.run([sys.executable, '-c', script], cwd=REPO, env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, timeout=60)
+            self.assertEqual(p.returncode, 0, p.stdout)
+            got = json.loads(p.stdout.strip().splitlines()[-1])
+            self.assertEqual(got, {'a': 'agent-one', 'b': 'line4', 'env': 'env',
+                                   'wrong': None, 'empty': None, 'count': 3})
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_bad_token_configuration_refuses_to_start(self):
+        import shutil
+        tmp = tempfile.mkdtemp(prefix='airadio-tokens-bad-')
+        try:
+            good = 'G' * 32
+            cases = []
+            cases.append(('missing file', {'RADIO_API_TOKENS_FILE': os.path.join(tmp, 'nope')},
+                          'cannot read'))
+            empty = os.path.join(tmp, 'empty')
+            with open(empty, 'w') as f:
+                f.write('# only comments\n\n')
+            cases.append(('empty file', {'RADIO_API_TOKENS_FILE': empty}, 'no tokens'))
+            short = os.path.join(tmp, 'short')
+            with open(short, 'w') as f:
+                f.write('short:' + 'x' * 10 + '\n')
+            cases.append(('short token', {'RADIO_API_TOKENS_FILE': short}, 'at least 24'))
+            spaced = os.path.join(tmp, 'spaced')
+            with open(spaced, 'w') as f:
+                f.write('agent:' + ('x' * 20) + ' ' + ('y' * 20) + '\n')
+            cases.append(('whitespace token', {'RADIO_API_TOKENS_FILE': spaced},
+                          'whitespace'))
+            dup = os.path.join(tmp, 'dup')
+            with open(dup, 'w') as f:
+                f.write('dup:' + good + '\n')
+            cases.append(('duplicate token', {'RADIO_API_TOKENS_FILE': dup,
+                                              'RADIO_API_TOKEN': good}, 'duplicates'))
+            cases.append(('short env token', {'RADIO_API_TOKEN': 'short'}, 'at least 24'))
+            for label, extra, needle in cases:
+                p = self._import(tmp, **extra)
+                self.assertNotEqual(p.returncode, 0, f'{label}: should refuse startup')
+                self.assertIn(needle, p.stdout, f'{label}: {p.stdout[:300]}')
+                self.assertNotIn(good, p.stdout, f'{label}: leaked token in output')
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_bearer_auth_over_http_and_cookie_precedence(self):
+        import shutil
+        tmp = tempfile.mkdtemp(prefix='airadio-tokens-http-')
+        try:
+            tok1, tok2 = 'T' * 32, 'U' * 32
+            tf = os.path.join(tmp, 'tokens')
+            with open(tf, 'w') as f:
+                f.write('file-agent:' + tok2 + '\n')
+            os.makedirs(os.path.join(tmp, 'radio'), exist_ok=True)
+            with open(os.path.join(tmp, 'radio', 'index.html'), 'w') as f:
+                f.write('<!doctype html><title>p</title>')
+            env = self._env(tmp, RADIO_API_TOKEN=tok1, RADIO_API_TOKENS_FILE=tf,
+                            RADIO_PUBLIC='0')
+            script = r"""
+import http.client, json, sys, threading, time
+sys.path.insert(0, 'webapp')
+import server
+srv = server.BoundedThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+th = threading.Thread(target=srv.serve_forever, daemon=True); th.start()
+port = srv.server_address[1]
+tok1, tok2 = 'T' * 32, 'U' * 32
+def req(method, path, headers=None, body=None):
+    h = dict(headers or {})
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        h['Content-Type'] = 'application/json'
+    c = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    c.request(method, path, body=data, headers=h)
+    r = c.getresponse(); b = r.read(); hd = dict(r.getheaders()); c.close()
+    return r.status, hd, b
+try:
+    st, _, b = req('GET', '/api/catalog')
+    assert st == 401, (st, b)
+    st, _, b = req('GET', '/api/catalog', {'Authorization': 'Bearer ' + tok1})
+    assert st == 200, (st, b)
+    st, _, b = req('GET', '/api/catalog', {'Authorization': 'bearer ' + tok2})
+    assert st == 200, (st, b)
+    st, _, b = req('GET', '/api/me', {'Authorization': 'Bearer ' + tok1})
+    assert st == 200 and json.loads(b) == {'authed': True, 'password_set': True}, (st, b)
+    for bad in ('Bearer wrong', 'Basic abc', 'Bearer', 'Bearer ' + tok1 + ' extra'):
+        st, _, b = req('GET', '/api/jobs', {'Authorization': bad})
+        assert st == 401, (bad, st, b)
+    # explicit invalid bearer never falls back to a valid session cookie
+    server.SESSIONS['live'] = time.time()
+    st, _, b = req('GET', '/api/catalog',
+                   {'Cookie': 'radio_session=live', 'Authorization': 'Bearer wrong'})
+    assert st == 401, (st, b)
+    st, _, b = req('GET', '/api/catalog', {'Cookie': 'radio_session=live'})
+    assert st == 200, (st, b)
+    # POST with bearer works without Origin; cross-origin is still refused
+    st, _, b = req('POST', '/api/fusion/suggest',
+                   {'Authorization': 'Bearer ' + tok1},
+                   {'a': 'The Stupendium', 'b': 'The Cog is Dead', 'lead': 'a'})
+    assert st == 200 and json.loads(b).get('draft'), (st, b)
+    st, _, b = req('POST', '/api/fusion/suggest',
+                   {'Authorization': 'Bearer ' + tok1, 'Origin': 'https://evil.example'},
+                   {'a': 'The Stupendium', 'b': 'The Cog is Dead'})
+    assert st == 403, (st, b)
+    # RADIO_PUBLIC=0: token unlocks /radio/ like a session cookie
+    st, _, b = req('GET', '/radio/')
+    assert st == 401, (st, b)
+    st, hd, b = req('GET', '/radio/', {'Authorization': 'Bearer ' + tok1})
+    assert st == 200, (st, b)
+    assert 'private' in hd.get('Cache-Control', '') and hd.get('Vary') == 'Cookie', hd
+    # logout clears a cookie, not a bearer token
+    st, _, b = req('POST', '/api/logout', {'Authorization': 'Bearer ' + tok1})
+    assert st == 200, (st, b)
+    st, _, b = req('GET', '/api/catalog', {'Authorization': 'Bearer ' + tok1})
+    assert st == 200, (st, b)
+    print('api token http ok')
+finally:
+    srv.shutdown(); srv.server_close()
+"""
+            p = subprocess.run([sys.executable, '-c', script], cwd=REPO, env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, timeout=60)
+            self.assertEqual(p.returncode, 0, p.stdout)
+            self.assertIn('api token http ok', p.stdout)
+            self.assertNotIn(tok1, p.stdout)
+            self.assertNotIn(tok2, p.stdout)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

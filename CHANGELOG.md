@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.5 — 2026-12-31
+
+### Added
+
+- **API bearer-token authentication**: agents and scripts can authenticate with
+  `Authorization: Bearer <token>` using `RADIO_API_TOKEN` (single token) or
+  `RADIO_API_TOKENS_FILE` (labeled `label:token` lines, mode 0600). Tokens are full-access
+  desk credentials, loaded once at startup, stored only as SHA-256 digests in memory and
+  compared in constant time; malformed or invalid bearer headers return 401 and never fall
+  back to a session cookie. Misconfigured, empty, short or duplicate token sources stop
+  startup. See [API.md](API.md) and [SECURITY.md](SECURITY.md).
+- **API reference (`API.md`)**: complete authenticated API documentation — auth recipes,
+  HTTP conventions, quick-start agent flow, every `/api/*` endpoint with request/response
+  shapes and validation ranges, job lifecycle, retry caveats, and relevant env settings.
+  Linked from `README.md` and `AGENTS.md`, and included in release trees.
+
 ## 0.1.4 — 2026-12-31
 
 ### Fixed
