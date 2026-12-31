@@ -420,6 +420,8 @@ div.fx-res-art { display: grid; place-items: center; font-size: 20px; border-rad
 @media (max-width: 640px) {
   .job { grid-template-columns: 84px 1fr; gap: 10px; }
   .job-cover, .job-cover-ph { width: 84px !important; height: 84px !important; }
+  .queue-seg { max-width: none; width: 100%; }
+  .queue-toolbar > .muted.small { display: none; }
 }
 .job.rendering { border-color: var(--warn); }
 .job.failed { border-color: var(--err); }
@@ -444,6 +446,15 @@ div.fx-res-art { display: grid; place-items: center; font-size: 20px; border-rad
 .job-kind { font-weight: 600; font-size: 15px; }
 .job-id { font-size: 12.5px; font-family: ui-monospace, monospace; }
 .job-history-note { margin: 0 2px 10px; }
+.queue-toolbar { flex-wrap: wrap; }
+.queue-seg { flex: 0 0 auto; max-width: 380px; margin-bottom: 0; }
+.queue-seg button { white-space: nowrap; }
+.queue-toolbar input[type="search"] { flex: 1; min-width: 180px; max-width: 420px; }
+.queue-note { margin: 0 2px 10px; }
+.queue-search-count { margin: 0 2px 8px; }
+.job-section-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-top: 6px; }
+.job-section-head h3 { margin: 0; font-size: 14px; }
+.job-section-links { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
 .job-status { margin-left: auto; font-size: 13.5px; white-space: nowrap; }
 .job-status.rendering { color: var(--warn); }
 .job-status.done { color: var(--ok); }

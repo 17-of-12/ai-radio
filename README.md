@@ -4,7 +4,7 @@ We asked a local music model to leave room between rap lines for a banjo and an 
 to answer. To hear how that went, play **I Am The Engine** (track 4) on
 [17 of 12 Radio](https://17of12.tech/radio/).
 
-**Release 0.1.1** is the current tagged public snapshot — see [CHANGELOG.md](CHANGELOG.md) and [SECURITY.md](SECURITY.md).
+**Release 0.1.2** is the current tagged public snapshot — see [CHANGELOG.md](CHANGELOG.md) and [SECURITY.md](SECURITY.md).
 
 **ai-radio** is the web app we built to make songs like that on our own hardware. Pick two artists
 and choose who leads. The app uses their catalog entries to draft a description of how they might
@@ -72,7 +72,11 @@ MUSIC_API=http://music-box:8000 python3 webapp/server.py
 Back in **Fusion**, load your pair and give the rapper a few lines of your own. Leave the lyrics
 blank for an instrumental. Select **15s** and click **Render** — progress and the finished
 player appear in place on the Fusion tab, and the job also shows up in **Queue**. A full 3:20
-track takes 5–9 minutes on our setup.
+track takes 5–9 minutes on our setup. **Queue** is the operational lane — active renders,
+recent failures and the last five completions, with search and an **All history** view;
+finished music lives in **Library** and cover history in **Covers**. Queued renders can be
+deleted from Queue before they start, and the Render button stays disabled while a Fusion render is
+in flight.
 
 ACE Music sings what's on the page. If you want the chorus three times, write it out three times.
 

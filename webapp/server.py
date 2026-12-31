@@ -57,9 +57,9 @@ import provision
 HERE = os.path.dirname(os.path.abspath(__file__))
 try:
     with open(os.path.join(os.path.dirname(HERE), 'VERSION')) as _vf:
-        APP_VERSION = _vf.read().strip() or '0.1.1'
+        APP_VERSION = _vf.read().strip() or '0.1.2'
 except OSError:
-    APP_VERSION = '0.1.1'
+    APP_VERSION = '0.1.2'
 REPO = os.environ.get('CATALOG_DIR', os.path.dirname(HERE))
 DATA = os.environ.get('DATA_DIR', os.path.join(HERE, 'data'))
 RADIO_DIR = os.environ.get('RADIO_DIR', os.path.join(HERE, 'radio'))
@@ -822,6 +822,7 @@ JOBS_LOCK = threading.Lock()
 JOBS = {}
 JOBS_FILE = os.path.join(DATA, 'jobs.json')
 MUSIC_Q, IMAGE_Q = [], []
+QUEUE_LOCK = threading.Lock()
 
 
 def _active_count(kind):
@@ -942,6 +943,9 @@ def jobs_load():
             if j.get('status') == 'rendering':
                 j['status'] = 'failed'
                 j['error'] = 'interrupted by server restart'
+            if j.get('cover_status') in ('queued', 'rendering'):
+                j['cover_status'] = 'failed'
+                j['cover_error'] = 'interrupted by server restart'
     except FileNotFoundError:
         JOBS = {}
     except (ValueError, KeyError, OSError) as e:
@@ -966,6 +970,22 @@ def jobs_save():
         except OSError:
             pass
     os.replace(tmp, JOBS_FILE)
+
+
+def jobs_window(all_jobs, limit=200, offset=0):
+    """Newest-first page of all_jobs; at offset 0 also pin every active job
+    (queued/rendering, or a music job whose cover is queued/rendering) so an
+    in-flight render cannot fall out of the poll window."""
+    limit = max(1, min(int(limit), 1000))
+    offset = max(0, int(offset))
+
+    def active(j):
+        return (j.get('status') in ('queued', 'rendering')
+                or (j.get('kind') == 'music'
+                    and j.get('cover_status') in ('queued', 'rendering')))
+
+    return [j for i, j in enumerate(all_jobs)
+            if (offset <= i < offset + limit) or (offset == 0 and active(j))]
 
 
 def job_new(kind, fields):
@@ -1652,7 +1672,8 @@ def radio_schedule_export(ids=()):
 
 def music_worker():
     while True:
-        jid = MUSIC_Q.pop(0) if MUSIC_Q else None
+        with QUEUE_LOCK:
+            jid = MUSIC_Q.pop(0) if MUSIC_Q else None
         if jid is None:
             time.sleep(1.5)
             continue
@@ -1660,6 +1681,8 @@ def music_worker():
         if not job:
             continue
         job_update(jid, status='rendering', started=time.time())
+        if jid not in JOBS:
+            continue   # cancelled while queued (deleted between pop and claim)
         # the mashup's cover is made at mashup time, in parallel on the image
         # box — unless a re-roll already reserved it or the image queue is full
         with JOBS_LOCK:
@@ -1913,6 +1936,8 @@ def mashup_cover_thread(jid):
         cover_seed = int(job.get('cover_seed', job.get('seed', 42)))
         png, _pid = comfy_generate_cover(slug(a), slug(b), prompt,
                                          cover_seed, int(job.get('cover_steps', 16)))
+        if jid not in JOBS:
+            return
         path = os.path.join(DATA, 'covers', jid + '.png')
         with open(path, 'wb') as f:
             f.write(png)
@@ -1936,7 +1961,8 @@ def mashup_cover_thread(jid):
 
 def image_worker():
     while True:
-        jid = IMAGE_Q.pop(0) if IMAGE_Q else None
+        with QUEUE_LOCK:
+            jid = IMAGE_Q.pop(0) if IMAGE_Q else None
         if jid is None:
             time.sleep(1.5)
             continue
@@ -1944,6 +1970,8 @@ def image_worker():
         if not job:
             continue
         job_update(jid, status='rendering', started=time.time())
+        if jid not in JOBS:
+            continue   # cancelled while queued (deleted between pop and claim)
         t0 = time.time()
         try:
             png, pid = comfy_generate_cover(job['a_slug'], job['b_slug'], job['prompt'],
@@ -2364,7 +2392,7 @@ class Handler(BaseHTTPRequestHandler):
         # The login surface must be reachable unauthenticated, or first-time
         # visitors get a 401 JSON instead of the login page (fixed 2026-12-19).
         if p in ('/', '/index.html', '/app.js', '/style.css', '/radio-inline.css',
-                 '/bootstrap.js', '/radio-validate.js'):
+                 '/bootstrap.js', '/radio-validate.js', '/queue-view.js'):
             name = 'index.html' if p == '/' else p[1:]
             full = os.path.join(HERE, 'static', name)
             if os.path.isfile(full):
@@ -2372,6 +2400,7 @@ class Handler(BaseHTTPRequestHandler):
                          'app.js': 'application/javascript',
                          'bootstrap.js': 'application/javascript',
                          'radio-validate.js': 'application/javascript',
+                         'queue-view.js': 'application/javascript',
                          'style.css': 'text/css',
                          'radio-inline.css': 'text/css; charset=utf-8'}[name]
                 return self._file(full, ctype, cache='no-cache')
@@ -2550,11 +2579,17 @@ class Handler(BaseHTTPRequestHandler):
                 all_jobs = [copy.deepcopy(j) for j in
                             sorted(JOBS.values(), key=lambda j: -j['created'])]
             qs = urllib.parse.parse_qs(u.query)
+            try:
+                limit = int(qs.get('limit', ['200'])[0])
+                offset = int(qs.get('offset', ['0'])[0])
+            except (TypeError, ValueError):
+                return self._json({'error': 'limit and offset must be integers'}, 400)
+            window = jobs_window(all_jobs, limit, offset)
             if qs.get('meta', [''])[0] in ('1', 'true', 'yes'):
                 total = len(all_jobs)
-                return self._json({'jobs': all_jobs[:200], 'total': total,
-                                   'hidden': max(0, total - 200)})
-            return self._json(all_jobs[:200])
+                return self._json({'jobs': window, 'total': total,
+                                   'hidden': max(0, total - len(window))})
+            return self._json(window)
         if p == '/art' or p.startswith('/art/'):
             fn = os.path.basename(p)
             full = os.path.join(REPO, 'art', fn)
@@ -2872,7 +2907,8 @@ class Handler(BaseHTTPRequestHandler):
                     'steps': steps,
                     'label': label, 'a': a, 'b': b,
                     'lead': lead})
-                MUSIC_Q.append(jid)
+                with QUEUE_LOCK:
+                    MUSIC_Q.append(jid)
             return self._json({'job_id': jid})
         if p == '/api/covers/delete':
             jid = self._text(body, 'id', strip=True, maxlen=80)
@@ -2910,12 +2946,27 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({'ok': True})
         if p == '/api/jobs/delete':
             jid = self._text(body, 'id', strip=True, maxlen=80)
+            cancelled = False
             with JOBS_LOCK:
                 job = JOBS.get(jid)
                 if not job:
                     return self._json({'error': 'not found'}, 404)
-                if job.get('status') in ('queued', 'rendering'):
-                    return self._json({'error': 'job is still active — wait for it to finish'}, 400)
+                if job.get('status') == 'rendering':
+                    return self._json({'error': 'job is rendering — cannot cancel a render that has already started'}, 400)
+                if job.get('kind') == 'music' and job.get('cover_status') in ('queued', 'rendering'):
+                    return self._json({'error': 'cover is still being drawn — delete after it finishes'}, 409)
+                if job.get('status') == 'queued':
+                    cancelled = True
+                    # stop the worker from ever picking it up
+                    with QUEUE_LOCK:
+                        try:
+                            MUSIC_Q.remove(jid)
+                        except ValueError:
+                            pass
+                        try:
+                            IMAGE_Q.remove(jid)
+                        except ValueError:
+                            pass
                 JOBS.pop(jid, None)
                 jobs_save()
             for fn in (os.path.join(DATA, 'audio', jid + '.wav'),
@@ -2930,7 +2981,7 @@ class Handler(BaseHTTPRequestHandler):
                 if jid in radio_playlist_load():
                     radio_playlist_save([i for i in radio_playlist_load() if i != jid])
                     radio_schedule_export([jid])
-            return self._json({'ok': True})
+            return self._json({'ok': True, 'cancelled': cancelled})
         if p == '/api/jobs/cover':
             a_slug = self._text(body, 'a_slug', strip=True, maxlen=120)
             b_slug = self._text(body, 'b_slug', strip=True, maxlen=120)
@@ -2956,7 +3007,8 @@ class Handler(BaseHTTPRequestHandler):
                     'a_slug': a_slug, 'b_slug': b_slug,
                     'prompt': prompt[:600],
                     'seed': cseed, 'steps': csteps})
-                IMAGE_Q.append(jid)
+                with QUEUE_LOCK:
+                    IMAGE_Q.append(jid)
             return self._json({'job_id': jid})
         return self._json({'error': 'not found'}, 404)
 

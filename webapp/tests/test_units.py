@@ -353,6 +353,125 @@ class PlayerCopyContractTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout)
 
 
+class JobsWindowTests(unittest.TestCase):
+    def test_jobs_window_paging_pinning_and_clamps(self):
+        import shutil
+        tmp = tempfile.mkdtemp(prefix='airadio-window-')
+        env = dict(os.environ)
+        env.update({
+            'DATA_DIR': os.path.join(tmp, 'data'),
+            'RADIO_DIR': os.path.join(tmp, 'radio'),
+            'ARCHIVE_DIR': os.path.join(tmp, 'archive'),
+            'CATALOG_DIR': REPO,
+        })
+        script = r"""
+import sys
+sys.path.insert(0, 'webapp')
+import server
+jobs = [{'id': str(i), 'kind': 'music', 'status': 'done', 'created': 10000 - i}
+        for i in range(250)]
+jobs[240]['status'] = 'queued'
+jobs[230]['cover_status'] = 'rendering'
+win = server.jobs_window(jobs)
+assert len(win) == 202, len(win)
+assert [j['id'] for j in win[:200]] == [str(i) for i in range(200)]
+assert [j['id'] for j in win[200:]] == ['230', '240'], [j['id'] for j in win[200:]]
+off = server.jobs_window(jobs, 200, 200)
+assert len(off) == 50 and off[0]['id'] == '200' and off[-1]['id'] == '249'
+lim = server.jobs_window(jobs, 5)
+assert len(lim) == 7 and [j['id'] for j in lim] == ['0', '1', '2', '3', '4', '230', '240']
+# offset != 0 must not pin an active job outside the slice
+jobs2 = [{'id': str(i), 'kind': 'music', 'status': 'done', 'created': 10000 - i}
+         for i in range(250)]
+jobs2[220]['status'] = 'queued'
+assert [j['id'] for j in server.jobs_window(jobs2, 5, 200)] == [str(i) for i in range(200, 205)]
+assert len(server.jobs_window(jobs2)) == 201
+assert server.jobs_window([], 0) == []
+assert server.jobs_window([], 99999) == []
+big = [{'id': str(i), 'kind': 'cover', 'status': 'done', 'created': 5000 - i}
+       for i in range(1200)]
+assert len(server.jobs_window(big, 99999)) == 1000
+assert len(server.jobs_window(big, 0)) == 1
+print('jobs_window ok')
+"""
+        try:
+            p = subprocess.run([sys.executable, '-c', script], cwd=REPO, env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            self.assertEqual(p.returncode, 0, p.stdout)
+            self.assertIn('jobs_window ok', p.stdout)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class QueueCancelTests(unittest.TestCase):
+    def test_delete_cancels_queued_job_but_refuses_rendering(self):
+        import shutil
+        tmp = tempfile.mkdtemp(prefix='airadio-cancel-')
+        env = dict(os.environ)
+        env.update({
+            'DATA_DIR': os.path.join(tmp, 'data'),
+            'RADIO_DIR': os.path.join(tmp, 'radio'),
+            'ARCHIVE_DIR': os.path.join(tmp, 'archive'),
+            'CATALOG_DIR': REPO,
+            'RADIO_PASSWORD': 'cancel-password',
+        })
+        script = r"""
+import json, sys, threading, time, urllib.request, urllib.error
+sys.path.insert(0, 'webapp')
+import server
+server.MUSIC_Q[:] = []
+server.IMAGE_Q[:] = []
+qjid = server.job_new('music', {'caption': 'x', 'duration_sec': 60, 'seed': 1, 'steps': 1, 'a': 'A', 'b': 'B'})
+server.MUSIC_Q.append(qjid)
+cid = server.job_new('cover', {'a_slug': 'a', 'b_slug': 'b', 'prompt': 'p', 'seed': 1, 'steps': 1})
+server.IMAGE_Q.append(cid)
+rjid = server.job_new('music', {'caption': 'y', 'duration_sec': 60, 'seed': 1, 'steps': 1, 'a': 'A', 'b': 'B'})
+server.job_update(rjid, status='rendering', started=time.time())
+server.SESSIONS['cancel-tok'] = time.time()
+srv = server.BoundedThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+th = threading.Thread(target=srv.serve_forever, daemon=True)
+th.start()
+base = f'http://127.0.0.1:{srv.server_address[1]}'
+def post(jid):
+    req = urllib.request.Request(base + '/api/jobs/delete',
+        data=json.dumps({'id': jid}).encode(), method='POST',
+        headers={'Content-Type': 'application/json', 'Cookie': 'radio_session=cancel-tok'})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+try:
+    st, b = post(qjid)
+    assert st == 200, (st, b)
+    assert json.loads(b).get('cancelled') is True
+    assert qjid not in server.JOBS and qjid not in server.MUSIC_Q
+    st, b = post(cid)
+    assert st == 200 and json.loads(b).get('cancelled') is True
+    assert cid not in server.JOBS and cid not in server.IMAGE_Q
+    st, b = post(rjid)
+    assert st == 400, (st, b)
+    assert rjid in server.JOBS
+    # music job with an in-flight cover cannot be deleted (orphan-cover guard)
+    dmid = server.job_new('music', {'caption': 'z', 'duration_sec': 60, 'seed': 1, 'steps': 1,
+                                    'a': 'A', 'b': 'B', 'status': 'done', 'cover_status': 'rendering'})
+    st, b = post(dmid)
+    assert st == 409, (st, b)
+    assert dmid in server.JOBS
+    print('cancel ok')
+finally:
+    srv.shutdown()
+    srv.server_close()
+"""
+        try:
+            p = subprocess.run([sys.executable, '-c', script], cwd=REPO, env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            self.assertEqual(p.returncode, 0, p.stdout)
+            self.assertIn('cancel ok', p.stdout)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class ServerHardeningTests(unittest.TestCase):
     def _run(self, script, password):
         tmp = tempfile.mkdtemp(prefix='airadio-unit-')
